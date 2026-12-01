@@ -47,6 +47,7 @@ EXPECTED_MODULES = {
     "deepseek_v4_cache",
     "deepseek_v4_metadata",
     "deepseek_v4_compressor",
+    "deepseek_v4_graph_warmup",
     "deepseek_v41",
     "deepseek_v41_device",
     "deepseek_v41_engram",
@@ -307,6 +308,7 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.deepseek_v2.init_indexer_wk_weights_proj",
     "vllm.model_executor.models.deepseek_v2.Indexer.process_weights_after_loading",
     "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls",
+    "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture",
     (
         "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner."
         "_overlap_allreduce_tail"

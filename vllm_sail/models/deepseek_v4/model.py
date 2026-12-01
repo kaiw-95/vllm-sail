@@ -20,7 +20,7 @@ from vllm.models.deepseek_v4.nvidia.model import (
 )
 from vllm.platforms import current_platform
 
-from vllm_sail.models.deepseek_v4.indexer import GRAPH_WARMUP
+from vllm_sail.models.deepseek_v4.indexer import graph_warmup
 
 if TYPE_CHECKING:
     import torch
@@ -161,8 +161,5 @@ class DeepseekV4ForCausalLM(NvidiaDeepseekV4ForCausalLM):
         ):
             return forward(input_ids, positions, intermediate_tensors, inputs_embeds)
 
-        token = GRAPH_WARMUP.set(True)
-        try:
+        with graph_warmup():
             return forward(input_ids, positions, intermediate_tensors, inputs_embeds)
-        finally:
-            GRAPH_WARMUP.reset(token)

@@ -17,6 +17,7 @@ def harness(modules):
         capturing=False,
         ready=False,
         calls=0,
+        quant_calls=0,
         fail=False,
         max_seq_len=1,
     )
@@ -42,6 +43,7 @@ def harness(modules):
             return Query()
 
         def _q_rope_quant(self, positions, q, rotary_emb, weights):
+            state.quant_calls += 1
             return q, weights
 
         def forward(
@@ -103,7 +105,7 @@ def harness(modules):
     indexer = load_patch(f"{base}/indexer.py")
     modules(
         "vllm_sail.models.deepseek_v4.indexer",
-        GRAPH_WARMUP=indexer.GRAPH_WARMUP,
+        graph_warmup=indexer.graph_warmup,
         DeepseekV4Indexer=indexer.DeepseekV4Indexer,
     )
     model_state = load_patch(f"{base}/model_state.py")
@@ -121,14 +123,28 @@ def harness(modules):
     attention_cls = load_patch(f"{base}/flashmla.py").DeepseekV4FlashMLAAttention
     model_cls = load_patch(f"{base}/model.py").DeepseekV4ForCausalLM
     config = NS(model_config=NS(hf_config=NS()))
-    model = model_cls(vllm_config=config)
-    dummy_inputs = model.get_model_state_cls()().prepare_dummy_inputs(1, 1)
-    assert dummy_inputs["positions"] == "dummy-pos"
+    text_model = model_cls(vllm_config=config)
+
+    def get_vl_model():
+        class UpstreamVLModel:
+            language_model = text_model.forward
+
+            def forward(self, input_ids, positions, intermediate, embeds, **kwargs):
+                return self.language_model(input_ids, positions, intermediate, embeds)
+
+        modules(
+            "vllm.models.deepseek_v4.common.vl_model",
+            DeepseekV4ForConditionalGeneration=UpstreamVLModel,
+        )
+        return load_patch(f"{base}/vl_model.py").DeepseekV4ForConditionalGeneration()
 
     def run():
-        return model.forward(None, "pos")
+        return text_model.forward(None, "pos")
 
-    def capture(prepare=None, *, stream_capturing=True):
+    def capture(prepare=None, *, stream_capturing=True, vl=False):
+        model = get_vl_model() if vl else text_model
+        dummy_inputs = model.get_model_state_cls()().prepare_dummy_inputs(1, 1)
+        assert dummy_inputs["positions"] == "dummy-pos"
         model.forward(None, **dummy_inputs)
         if prepare is not None:
             prepare()
@@ -143,13 +159,15 @@ def harness(modules):
     return state, capture, run
 
 
-def test_short_context_projection_is_ready_before_capture(harness):
+@pytest.mark.parametrize("vl", [False, True], ids=["text", "vl"])
+def test_short_context_projection_is_ready_before_capture(harness, vl):
     state, capture, run = harness
     assert run() == (None, None, None)
     assert state.calls == 0
-    capture()
+    capture(vl=vl)
     assert state.ready
     assert state.calls == 2
+    assert state.quant_calls == 1
     run()
     assert state.calls == 2  # ordinary short-context inference stays cheap
 
@@ -195,3 +213,117 @@ def test_long_context_warmup_does_not_duplicate_projection(harness):
     state.max_seq_len = 8192
     capture()
     assert state.calls == 2
+
+
+@pytest.fixture
+def draft_capture(modules, harness):
+    state, _, run = harness
+
+    class CudaGraphManager:
+        def __init__(self, draft_arch, factory_uses_warmup_flag):
+            self.vllm_config = NS(
+                speculative_config=NS(draft_model_config=NS(architectures=[draft_arch]))
+            )
+            self.factory_uses_warmup_flag = factory_uses_warmup_flag
+
+        def capture(self, create_forward_fn, *, stream_capturing):
+            warmup_kwargs = {"warmup": True} if self.factory_uses_warmup_flag else {}
+            record_kwargs = {"warmup": False} if self.factory_uses_warmup_flag else {}
+            forward = create_forward_fn("descriptor", **warmup_kwargs)
+            forward("none")
+            assert run() == (None, None, None)
+            state.capturing = stream_capturing
+            try:
+                forward("piecewise")
+                create_forward_fn("descriptor", **record_kwargs)("full")
+            finally:
+                state.capturing = False
+
+    class SpeculatorCudaGraphManager(CudaGraphManager):
+        pass
+
+    class DFlashCudaGraphManager(CudaGraphManager):
+        pass
+
+    modules("vllm.v1.worker.gpu.cudagraph_utils", CudaGraphManager=CudaGraphManager)
+    modules(
+        "vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils",
+        SpeculatorCudaGraphManager=SpeculatorCudaGraphManager,
+    )
+    modules(
+        "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
+        DFlashCudaGraphManager=DFlashCudaGraphManager,
+    )
+    load_patch("vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py")
+    managers = {
+        "target": CudaGraphManager,
+        "mtp": SpeculatorCudaGraphManager,
+        "dspark": DFlashCudaGraphManager,
+    }
+
+    def capture(
+        manager, arch, *, stream_capturing=False, factory_uses_warmup_flag=True
+    ):
+        def create_forward_fn(desc, **kwargs):
+            assert desc == "descriptor"
+            assert ("warmup" in kwargs) == factory_uses_warmup_flag
+
+            def forward(mode):
+                state.mode = mode
+                return run()
+
+            return forward
+
+        managers[manager](arch, factory_uses_warmup_flag).capture(
+            create_forward_fn, stream_capturing=stream_capturing
+        )
+
+    return state, capture
+
+
+@pytest.mark.parametrize(
+    ("manager", "arch"),
+    [("mtp", "DeepSeekV4MTPModel"), ("dspark", "DSparkDraftModel")],
+)
+@pytest.mark.parametrize("stream_capturing", [True, False], ids=["capture", "eager"])
+@pytest.mark.parametrize(
+    "factory_uses_warmup_flag", [True, False], ids=["current-pin", "post-70190"]
+)
+def test_draft_graph_warms_only_eager_capture_forward(
+    draft_capture, manager, arch, stream_capturing, factory_uses_warmup_flag
+):
+    state, capture = draft_capture
+    capture(
+        manager,
+        arch,
+        stream_capturing=stream_capturing,
+        factory_uses_warmup_flag=factory_uses_warmup_flag,
+    )
+    assert state.calls == (3 if stream_capturing else 1)
+
+
+@pytest.mark.parametrize(
+    ("manager", "arch", "ppu"),
+    [
+        ("mtp", "OtherMTPModel", True),
+        ("dspark", "DSparkV41DraftModel", True),
+        ("target", "DeepSeekV4MTPModel", True),
+        ("mtp", "DeepSeekV4MTPModel", False),
+    ],
+)
+def test_other_graph_managers_keep_original_behavior(draft_capture, manager, arch, ppu):
+    state, capture = draft_capture
+    state.ppu = ppu
+    capture(manager, arch)
+    assert state.calls == 0
+
+
+def test_draft_warmup_scope_restores_on_error(draft_capture, harness):
+    state, capture = draft_capture
+    _, _, run = harness
+    state.fail = True
+    with pytest.raises(ValueError, match="warmup failed"):
+        capture("mtp", "DeepSeekV4MTPModel")
+    state.fail = False
+    assert run() == (None, None, None)
+    assert state.calls == 1
