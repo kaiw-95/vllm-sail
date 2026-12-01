@@ -58,8 +58,13 @@ def harness(modules, patch_utils_module):
         return indexer.forward(None, "qr", None, "weights", "pos", "rope")
 
     class Manager:
-        def capture(self):
-            run()
+        def _warmup_for_capture(self, forward_fn):
+            forward_fn()
+
+        def capture(self, prepare=None):
+            self._warmup_for_capture(run)
+            if prepare is not None:
+                prepare()
             state.capturing = True
             try:
                 return run()
@@ -101,6 +106,17 @@ def test_warmup_scope_restores_on_error(harness):
     before = state.calls
     run()
     assert state.calls == before
+
+
+def test_warmup_scope_ends_before_capture_preparation(harness):
+    state, runner, run = harness
+
+    def prepare():
+        assert run() == (None, None, None)
+        assert state.calls == 1
+
+    runner.capture(prepare=prepare)
+    assert state.calls == 2
 
 
 def test_non_ppu_keeps_original_behavior(harness):
