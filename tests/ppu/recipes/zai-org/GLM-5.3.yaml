@@ -157,6 +157,13 @@ presets:
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       VLLM_HOST_IP: "{kv_ip}"
       VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+    variant_overrides:
+      default:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
+          - --block-size
+          - "256"
   pd_decode:
     hardware: zhenwu_m890
     topology:
@@ -186,6 +193,11 @@ presets:
       MOONCAKE_PROTOCOL: rdma
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
       VLLM_HOST_IP: "{kv_ip}"
+    variant_overrides:
+      default:
+        args:
+          - --block-size
+          - "256"
 notes: >-
   Reference #0 full-scenario serving recipe for zai-org/GLM-5.3 on Zhenwu M890
   (default mxfp4 requires a provisioned local checkpoint asset or authenticated
@@ -194,6 +206,5 @@ notes: >-
   with MTP), 4-node DP32+EP decode_ep, and paired Mooncake
   pd_prefill/pd_decode disaggregation presets. PD decode keeps TP8 with DP1+EP8
   rather than DP8+EP8, which measured 10.3% slower. Tool-call and reasoning
-  parsers are unified on glm47, memory utilization is cleaned to 0.9 (with 0.95
-  hardware override ready for Zhenwu 810E once public INT8 checkpoints are
-  released), and prefix caching is policy-owned.
+  parsers are unified on glm47. MXFP4 PD uses block size 256 on both roles and
+  memory utilization 0.95 on prefill. Prefix caching is policy-owned.
