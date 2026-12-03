@@ -53,6 +53,10 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``moe_marlin_gate`` — VLLM_PPU_ENABLE_MOE_MARLIN default-off gate.
 """
 
+from vllm_sail.patch.enhancement.models import minimax_m3_ops
+
+minimax_m3_ops.install()
+
 # Capture the shared Q alias for V4.1 before V4 patches it to avoid duplicate registration.
 from vllm_sail.patch.enhancement.models import deepseek_v41_int8  # noqa: F401, I001
 from vllm_sail.patch.enhancement.models import (
@@ -76,7 +80,6 @@ from vllm_sail.patch.enhancement.models import (
     llama4,  # noqa: F401
     minimax_m3,  # noqa: F401
     minimax_m3_msa,  # noqa: F401
-    minimax_m3_ops,  # noqa: F401
     moe_marlin_gate,  # noqa: F401
     qwen3_moe,  # noqa: F401
     qwen3_next,  # noqa: F401
@@ -89,6 +92,3 @@ from vllm_sail.patch.enhancement.models import (
     step5_norm,  # noqa: F401
     step5_soft_fp8,  # noqa: F401
 )
-
-# Leaf-style: preload the MiniMax ops package without quack on PPU.
-minimax_m3_ops.install()
