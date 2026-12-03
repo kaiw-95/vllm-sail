@@ -93,10 +93,20 @@ def _load(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return module
 
 
-def test_install_preloads_under_stub_then_rebinds_loudly(monkeypatch) -> None:
+@pytest.mark.parametrize("quack_loaded", [False, True])
+def test_install_preloads_under_stub_then_rebinds_loudly(
+    monkeypatch, quack_loaded
+) -> None:
     module = _load(monkeypatch)
     _Platform.ppu = True
     sys.modules.pop(_KERNEL, None)
+    prior = {}
+    for name in ("quack", "quack.compile_utils"):
+        if quack_loaded:
+            prior[name] = types.ModuleType(name)
+            monkeypatch.setitem(sys.modules, name, prior[name])
+        else:
+            monkeypatch.delitem(sys.modules, name, raising=False)
 
     real_import = importlib.import_module
     created: dict[str, types.ModuleType] = {}
@@ -104,8 +114,8 @@ def test_install_preloads_under_stub_then_rebinds_loudly(monkeypatch) -> None:
     def fake_import(name, *args, **kwargs):
         if name == _KERNEL:
             # The temporary quack stub must be in place during the preload.
-            assert "quack" in sys.modules
-            assert "quack.compile_utils" in sys.modules
+            for key in ("quack", "quack.compile_utils"):
+                assert sys.modules[key] is not prior.get(key)
             kernel = types.ModuleType(_KERNEL)
             kernel.make_fake_tensor = lambda *a, **k: "original"  # type: ignore[attr-defined]
             sys.modules[_KERNEL] = kernel
@@ -120,9 +130,8 @@ def test_install_preloads_under_stub_then_rebinds_loudly(monkeypatch) -> None:
     kernel = created["kernel"]
     with pytest.raises(NotImplementedError, match="not supported on PPU"):
         kernel.make_fake_tensor(object())
-    # The temporary stub is removed once the kernel module is loaded.
-    assert "quack" not in sys.modules
-    assert "quack.compile_utils" not in sys.modules
+    assert sys.modules.get("quack") is prior.get("quack")
+    assert sys.modules.get("quack.compile_utils") is prior.get("quack.compile_utils")
     assert len(PATCH_REGISTRY) == before + 1
     record = PATCH_REGISTRY[-1]
     assert record.target == module._TARGET

@@ -50,13 +50,15 @@ def install() -> None:
     compile_utils_stub = types.ModuleType("quack.compile_utils")
     compile_utils_stub.make_fake_tensor = _unsupported_make_fake_tensor
     quack_stub.compile_utils = compile_utils_stub
-    sys.modules["quack"] = quack_stub
-    sys.modules["quack.compile_utils"] = compile_utils_stub
+    stubs = {"quack": quack_stub, "quack.compile_utils": compile_utils_stub}
+    previous = {name: sys.modules[name] for name in stubs if name in sys.modules}
+    sys.modules.update(stubs)
     try:
         kernel = importlib.import_module(_KERNEL)
     finally:
-        sys.modules.pop("quack", None)
-        sys.modules.pop("quack.compile_utils", None)
+        for name in stubs.keys() - previous.keys():
+            sys.modules.pop(name, None)
+        sys.modules.update(previous)
     # The module bound the stub by value; make any real use fail loudly.
     kernel.make_fake_tensor = _unsupported_make_fake_tensor
     PATCH_REGISTRY.append(

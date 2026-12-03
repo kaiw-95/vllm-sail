@@ -1,14 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bare-CPU behavioural regression for the Kimi-K2.5 processor flag shim.
-
-``patch/enhancement/models/kimi_k25_processor.py`` shims
-``image_processor.preprocess`` for the duration of ``KimiK25Processor.__call__``
-to drop ``do_rescale``/``do_normalize`` flags the checkpoint processor rejects.
-These tests exercise the shim against a stub processor: rejected flags are
-dropped and the call succeeds, unrelated TypeErrors propagate, accepted flags
-pass through, and the instance's ``preprocess`` is restored afterwards. Runs
-with no vLLM and no torch.
-"""
+"""Kimi-K2.5 checkpoint processors can reject vLLM's image profiling flags."""
 
 from __future__ import annotations
 
@@ -67,7 +58,7 @@ def _load(monkeypatch: pytest.MonkeyPatch):
                 raise TypeError(
                     f"preprocess() got an unexpected keyword argument '{rejected[0]}'"
                 )
-            return ("processed", medias, return_tensors)
+            return {"pixel_values": medias}
 
     class KimiK25Processor:
         def __init__(self):
@@ -78,6 +69,7 @@ def _load(monkeypatch: pytest.MonkeyPatch):
 
     stub = types.ModuleType(_TARGET_MODULE)
     stub.KimiK25Processor = KimiK25Processor  # type: ignore[attr-defined]
+    stub.BatchFeature = lambda data, tensor_type: (data, tensor_type)
     _register_chain(monkeypatch, _TARGET_MODULE, stub)
 
     name = f"_kimi_k25_proc_test_{id(object())}"
@@ -92,29 +84,29 @@ def _load(monkeypatch: pytest.MonkeyPatch):
     return module, stub
 
 
-def test_call_drops_rejected_flags_and_restores(monkeypatch) -> None:
+def test_call_drops_rejected_flags_without_replacing_preprocess(monkeypatch) -> None:
     _, stub = _load(monkeypatch)
     processor = stub.KimiK25Processor()
     result = processor(
-        ["img"], return_tensors="pt", do_rescale=False, do_normalize=False
+        vision_chunks=["img"],
+        return_tensors="pt",
+        do_rescale=False,
+        do_normalize=False,
     )
-    assert result == ("processed", ["img"], "pt")
-    # The shim was an instance attribute; it is removed afterwards so the class
-    # method is used again (the processor had no own preprocess before the call).
+    assert result == ({"pixel_values": ["img"]}, "pt")
     assert "preprocess" not in vars(processor.image_processor)
 
 
-def test_call_reraises_unrelated_typeerror_and_restores_own(monkeypatch) -> None:
+def test_call_reraises_unrelated_typeerror(monkeypatch) -> None:
     _, stub = _load(monkeypatch)
     processor = stub.KimiK25Processor()
 
     def boom(*args, **kwargs):
-        raise TypeError("something else entirely")
+        raise TypeError("do_rescale must be a boolean")
 
     processor.image_processor.preprocess = boom
-    with pytest.raises(TypeError, match="something else entirely"):
-        processor(["img"], do_rescale=False)
-    # An own preprocess is restored exactly, not deleted.
+    with pytest.raises(TypeError, match="do_rescale must be a boolean"):
+        processor(vision_chunks=["img"], do_rescale=False)
     assert processor.image_processor.preprocess is boom
 
 
@@ -123,9 +115,13 @@ def test_call_passes_accepted_flags_through(monkeypatch) -> None:
     processor = stub.KimiK25Processor()
 
     def accept(*args, **kwargs):
-        return ("ok", kwargs)
+        assert processor.image_processor.preprocess is accept
+        return kwargs
 
     processor.image_processor.preprocess = accept
-    result = processor(["img"], do_rescale=False, do_normalize=False)
-    assert result == ("ok", {"do_rescale": False, "do_normalize": False})
+    result = processor(vision_chunks=["img"], do_rescale=False, do_normalize=False)
+    assert result == (
+        {"do_rescale": False, "do_normalize": False, "return_tensors": None},
+        None,
+    )
     assert processor.image_processor.preprocess is accept
