@@ -1079,7 +1079,8 @@ def test_unset_env_precedence_and_server_process(tmp_path, monkeypatch) -> None:
     )
     peers = "DEEPEP_NUM_MAX_ICN_PEERS"
     shmem = "SAILSHMEM_DISABLE_MNNVL"
-    doc["ppu"]["external_env"].append(peers)
+    if peers not in doc["ppu"]["external_env"]:
+        doc["ppu"]["external_env"].append(peers)
     doc["model"]["base_env"][peers] = "32"
     doc["model"]["unset_env"] = [shmem]
     preset = doc["presets"]["decode"]
