@@ -3940,7 +3940,7 @@ def _resolve_recipe_from_doc(
 
     resolved_ctx = f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
     _validate_topology_flag_and_placeholder_wiring(
-        flags_only,
+        _render_entries(digest_flags),
         server_env,
         topo_kind=str(eff_topology["kind"]),
         topo_nodes=int(eff_topology["nodes"]),
@@ -4176,20 +4176,7 @@ def _validate_env_block(
 ) -> None:
     checked = _check_str_dict(env, context=context)
     for name, val in checked.items():
-        if name in FORBIDDEN_RECIPE_ENV:
-            raise ValidationError(
-                f"{context}: runtime-mode env {name!r} must not be set in recipe"
-            )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
-            raise ValidationError(
-                f"{context}: env {name!r} does not match allowed prefixes"
-            )
-        if (name.startswith(EXTERNAL_ENV_PREFIXES) or name in EXTERNAL_ENV_EXACT) and (
-            name not in external_env
-        ):
-            raise ValidationError(
-                f"{context}: external env {name!r} must be listed in ppu.external_env"
-            )
+        _validate_recipe_env_name(name, external_env=external_env, context=context)
         unknown_ph = sorted(
             set(_PLACEHOLDER_RE.findall(val)) - set(TOPOLOGY_PLACEHOLDERS)
         )
@@ -4200,26 +4187,37 @@ def _validate_env_block(
             )
 
 
+def _validate_recipe_env_name(
+    name: str, *, external_env: set[str], context: str, unset: bool = False
+) -> None:
+    action = "unset" if unset else "set"
+    if name in FORBIDDEN_RECIPE_ENV:
+        raise ValidationError(
+            f"{context}: runtime-mode env {name!r} must not be {action} in recipe"
+        )
+    prefixes = ALLOWED_ENV_PREFIXES + (UNSET_ALLOWED_ENV_PREFIXES if unset else ())
+    if not name.startswith(prefixes):
+        prefix_type = "unset prefixes" if unset else "prefixes"
+        raise ValidationError(
+            f"{context}: env {name!r} does not match allowed {prefix_type}"
+        )
+    if (name.startswith(EXTERNAL_ENV_PREFIXES) or name in EXTERNAL_ENV_EXACT) and (
+        name not in external_env
+    ):
+        raise ValidationError(
+            f"{context}: external env {name!r} must be listed in ppu.external_env"
+        )
+
+
 def _validate_unset_env(value: Any, *, external_env: set[str], context: str) -> None:
     for name in _check_str_list(value, context=context):
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
             raise ValidationError(
                 f"{context}: invalid environment variable name {name!r}"
             )
-        if name in FORBIDDEN_RECIPE_ENV:
-            raise ValidationError(
-                f"{context}: runtime-mode env {name!r} must not be unset in recipe"
-            )
-        if not name.startswith(ALLOWED_ENV_PREFIXES + UNSET_ALLOWED_ENV_PREFIXES):
-            raise ValidationError(
-                f"{context}: env {name!r} does not match allowed unset prefixes"
-            )
-        if (name.startswith(EXTERNAL_ENV_PREFIXES) or name in EXTERNAL_ENV_EXACT) and (
-            name not in external_env
-        ):
-            raise ValidationError(
-                f"{context}: external env {name!r} must be listed in ppu.external_env"
-            )
+        _validate_recipe_env_name(
+            name, external_env=external_env, context=context, unset=True
+        )
 
 
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")

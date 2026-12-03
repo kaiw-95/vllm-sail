@@ -973,12 +973,22 @@ def test_multi_node_tp_pp_or_dp_without_ep(tmp_path, variant, devices, parallel_
 
 def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) -> None:
     doc = yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
-    variant = doc["variants"]["fp8"]
-    variant.update(hardware="zhenwu_810e", precision="w4a16_mxfp4")
+    doc["variants"]["w4a16"] = {
+        "hardware": "zhenwu_810e",
+        "precision": "w4a16_mxfp4",
+        "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 16},
+        "assets": {"model": "glm-fixture-w4a16", "tokenizer": "glm-fixture-w4a16"},
+        "hf_model_id": "example/glm-fixture-w4a16",
+        "served_name": "glm-fixture-w4a16",
+        "golden_model_key": "glm_fixture_w4a16",
+        "extra_args": ["--tensor-parallel-size", "16"],
+    }
     for slot, role in (("pd_prefill", "prefill"), ("pd_decode", "decode")):
         preset = doc["presets"][slot]
         preset.pop("hardware", None)
         preset.pop("variants", None)
+        preset["args"][preset["args"].index("--gpu-memory-utilization") + 1] = "0.9"
+        preset["select"] = {"features": {"spec_decoding": True}}
         preset["hardware_overrides"] = {
             "zhenwu_810e": {
                 "topology": {
@@ -989,7 +999,7 @@ def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) ->
                 },
                 "tp": 16,
                 "remove_args": ["--data-parallel-size"],
-                "select": {"features": {"spec_decoding": True}},
+                "select": {"features": {"spec_decoding": False}},
                 "json_args": {"--speculative-config": {"kv_cache_dtype": "bfloat16"}},
             }
         }
@@ -997,27 +1007,49 @@ def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) ->
             "default": {
                 "args": ["--gpu-memory-utilization", "0.95", "--block-size", "256"]
             },
-            "fp8": {"json_args": {"--speculative-config": {"kv_cache_dtype": "fp8"}}},
+            "w4a16": {
+                "select": {"features": {"spec_decoding": True}},
+                "json_args": {"--speculative-config": {"kv_cache_dtype": "fp8"}},
+            },
         }
-    # GLM's standalone multi-node preset only applies to M890.
-    doc["presets"]["decode_ep"]["hardware"] = "zhenwu_m890"
+    decode_ep = doc["presets"]["decode_ep"]
+    del decode_ep["hardware"]
+    decode_ep["hardware_overrides"] = {
+        "zhenwu_810e": {
+            "topology": {"kind": "multi_node_ep", "nodes": 4, "devices_per_node": 16},
+            "args": ["--data-parallel-size", "64"],
+        }
+    }
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(doc))
+    entries = ppu_recipe.iter_recipe_catalog_entries(path)
     assert {
         (item["variant"], item["hardware"], item["resolved"]["ppu_count"])
-        for item in ppu_recipe.iter_recipe_catalog_entries(path)
+        for item in entries
         if item["preset"] == "pd_prefill"
-    } == {("default", "zhenwu_m890", 8), ("fp8", "zhenwu_810e", 16)}
+    } == {
+        ("default", "zhenwu_m890", 8),
+        ("fp8", "zhenwu_m890", 8),
+        ("w4a16", "zhenwu_810e", 16),
+    }
+    assert {
+        (item["hardware"], item["resolved"]["ppu_count"])
+        for item in entries
+        if item["preset"] == "decode_ep"
+    } == {("zhenwu_m890", 32), ("zhenwu_810e", 64)}
     for slot in ("pd_prefill", "pd_decode"):
         m890 = ppu_recipe.resolve_recipe(path, preset=slot, base_env={})
         assert m890["flags"][m890["flags"].index("--block-size") + 1] == "256"
         assert (
             m890["flags"][m890["flags"].index("--gpu-memory-utilization") + 1] == "0.95"
         )
-        eight_ten = ppu_recipe.resolve_recipe(
-            path, variant="fp8", preset=slot, base_env={}
+        fp8 = ppu_recipe.resolve_recipe(path, variant="fp8", preset=slot, base_env={})
+        assert "--block-size" not in fp8["flags"]
+        assert fp8["flags"][fp8["flags"].index("--gpu-memory-utilization") + 1] == "0.9"
+        zhenwu_810e = ppu_recipe.resolve_recipe(
+            path, variant="w4a16", preset=slot, base_env={}
         )
-        flags = eight_ten["flags"]
+        flags = zhenwu_810e["flags"]
         assert flags[flags.index("--tensor-parallel-size") + 1] == "16"
         assert (
             json.loads(flags[flags.index("--speculative-config") + 1])["kv_cache_dtype"]
@@ -1111,7 +1143,7 @@ def test_draft_model_asset_is_resolved_without_exposing_mapped_path(tmp_path, pr
     ppu_recipe.redact_and_verify_public_payload(public, allow_loopback=True)
     assert public["resolved_draft_model"] == "Inferact/MiniMax-M3-EAGLE3"
     assets = tmp_path / "assets.yaml"
-    local_path = "/" + "ppusw" + "/fixture-draft"
+    local_path = "/" + "ppusw" + "/{release}/fixture-draft"
     assets.write_text(yaml.safe_dump({"fixture-draft": local_path}))
     mapped = ppu_recipe.resolve_recipe(
         path, preset=preset, assets_map_path=assets, base_env={}
@@ -1122,7 +1154,9 @@ def test_draft_model_asset_is_resolved_without_exposing_mapped_path(tmp_path, pr
         == local_path
     )
     assert mapped["config_digest"] == public["config_digest"]
-    settings["json_args"]["--speculative-config"]["model"] = local_path
+    settings["json_args"]["--speculative-config"]["model"] = local_path.replace(
+        "{release}/", ""
+    )
     path.write_text(yaml.safe_dump(doc))
     with pytest.raises(ppu_recipe.ValidationError, match="matched local_path"):
         ppu_recipe.resolve_recipe(path, preset=preset, base_env={})
