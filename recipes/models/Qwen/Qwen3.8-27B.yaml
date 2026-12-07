@@ -38,6 +38,9 @@ variants:
   tp1:
     label: BF16 (TP1 Probe)
     doc_tier: ci_only
+    sources:
+      huggingface: Qwen/Qwen3.8-27B
+      modelscope: Qwen/Qwen3.8-27B
     precision: bf16
     hardware: zhenwu_m890
     topology:

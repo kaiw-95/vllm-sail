@@ -46,6 +46,56 @@ def checkouts(job):
     ]
 
 
+@pytest.mark.parametrize("recipe_root", ["recipes/models", "tests/ppu/recipes"])
+def test_fast_sanity_preflight_resolves_both_recipe_layouts(tmp_path, recipe_root):
+    runtime = workflow("ppu-build-and-test.yaml")["jobs"]["runtime-image"]
+    steps = {step.get("id"): step for step in runtime["steps"]}
+    candidate = tmp_path / "candidate"
+    ci_dir = candidate / "scripts/ci"
+    shutil.copytree(ROOT / "scripts/ci", ci_dir)
+    candidate_selector = ci_dir / "ppu_e2e_select.py"
+    candidate_selector.write_text(
+        'raise SystemExit("candidate selector executed")\n'
+        + candidate_selector.read_text()
+    )
+
+    model_path = "Qwen/Qwen3.8-27B.yaml"
+    recipe_path = f"{recipe_root}/{model_path}"
+    recipe = candidate / recipe_path
+    recipe.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "recipes/models" / model_path, recipe)
+    policy_path = "tests/ppu/policy/models/qwen3.8-27b.yaml"
+    policy = candidate / policy_path
+    policy.parent.mkdir(parents=True)
+    policy.write_text(
+        (ROOT / policy_path)
+        .read_text()
+        .replace(f"recipes/models/{model_path}", recipe_path)
+    )
+
+    output = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "SOURCE_DIR": str(candidate),
+        "TRUSTED_DIR": str(ROOT),
+        "RUN_ALL_TESTS": "false",
+        "CHANGED_FILES_JSON": json.dumps([recipe_path]),
+    }
+    subprocess.run(["bash", "-e", "-c", steps["recipe"]["run"]], env=env, check=True)
+    assert output.read_text() == "supported=true\n"
+    subprocess.run(
+        ["bash", "-e", "-c", steps["recipe_matrix"]["run"]], env=env, check=True
+    )
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values["allow_empty"] == "true"
+    entries = json.loads(values["recipe_matrix"])["include"]
+    assert [entry["key"] for entry in entries] == ["qwen3.8-27b"]
+    assert entries[0]["recipe_path"] == recipe_path
+
+
 @pytest.mark.parametrize(
     "name,job_id,ref",
     [

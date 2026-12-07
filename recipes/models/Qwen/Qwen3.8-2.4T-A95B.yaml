@@ -105,9 +105,9 @@ variants:
       NCCL_MNNVL_ENABLE: "1"
       VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL: "1"
   fp8:
-    label: FP8
+    label: FP8-Blockwise
     sources:
-      huggingface: T-HEAD/Qwen3.8-2.4T-A95B-FP8
+      huggingface: Qwen/Qwen3.8-2.4T-A95B-FP8
     precision: fp8
     hardware: zhenwu_m890
     topology:
