@@ -197,7 +197,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "pr_number": "${{ inputs.pr_number }}",
         "pr_head_ref": "${{ needs.validate.outputs.pr_head_ref }}",
     }
-    assert "if" not in cpu
+    assert cpu["if"] == "needs.validate.outputs.upstream_reuse_only != 'true'"
     assert "secrets" not in cpu
     ppu = jobs["ppu"]
     assert ppu["needs"] == "validate"
@@ -212,6 +212,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "wheel_source_sha": "${{ needs.validate.outputs.wheel_source_sha }}",
         "run_all_tests": "${{ needs.validate.outputs.run_all_tests == 'true' }}",
         "changed_files": "${{ needs.validate.outputs.changed_files }}",
+        "upstream_reuse_only": "${{ needs.validate.outputs.upstream_reuse_only == 'true' }}",
     }
     validate = jobs["validate"]
     assert validate["permissions"] == {
@@ -232,6 +233,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "wheel_source_sha",
             "run_all_tests",
             "changed_files",
+            "upstream_reuse_only",
         )
     }
     report = jobs["report"]
@@ -387,6 +389,7 @@ def test_pr_pipeline_structure():
         "wheel_source_sha",
         "run_all_tests",
         "changed_files",
+        "upstream_reuse_only",
     }
     assert inputs["pr_head_sha"]["type"] == "string"
     assert inputs["pr_head_sha"]["required"] is True
@@ -445,6 +448,8 @@ def test_pr_pipeline_structure():
     }
     assert inputs["resolve_native_donors"]["type"] == "boolean"
     assert inputs["resolve_native_donors"]["default"] is False
+    assert inputs["upstream_reuse_only"]["type"] == "boolean"
+    assert inputs["upstream_reuse_only"]["default"] is False
     assert build["needs"] == "runtime-image"
     assert jobs["gate"]["needs"] == [
         "runtime-image",
@@ -462,6 +467,7 @@ def test_pr_pipeline_structure():
         "JOB_RESULTS": "${{ toJSON(needs) }}",
         "SKIP_PPU": "${{ inputs.skip_ppu }}",
         "SKIP_DEVICE_TESTS": "${{ inputs.skip_device_tests }}",
+        "UPSTREAM_REUSE_ONLY": "${{ inputs.upstream_reuse_only }}",
         "RUN_ALL_TESTS": "${{ inputs.run_all_tests || '' }}",
         "EXISTING_BUILD_RUN_ID": "${{ inputs.existing_build_run_id || '' }}",
         "WHEEL_SOURCE_SHA": "${{ inputs.wheel_source_sha || '' }}",
@@ -568,6 +574,26 @@ def test_skip_device_tests_guards_the_device_lanes():
         assert not expression(jobs[job_id]["if"], context)
     assert expression(jobs["build"]["if"], context)
     assert expression(jobs["gate"]["if"], context)
+
+
+@pytest.mark.parametrize("recipe_supported", ["true", "false"])
+def test_upstream_reuse_only_skips_unrelated_ppu_lanes(build_jobs, recipe_supported):
+    context = {
+        "github.event_name": "workflow_dispatch",
+        "inputs.upstream_reuse_only": True,
+        "needs.runtime-image.result": "success",
+        "needs.runtime-image.outputs.upstream_reuse": "true",
+        "needs.runtime-image.outputs.recipe_sanity": recipe_supported,
+        "needs.build.result": "success",
+        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+    }
+    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity"):
+        assert not expression(build_jobs[job_id]["if"], context)
+    for job_id in ("runtime-image", "build", "upstream-reuse", "gate"):
+        assert expression(build_jobs[job_id]["if"], context)
+    for step in build_jobs["runtime-image"]["steps"]:
+        if step.get("id") in {"recipe", "recipe_matrix"}:
+            assert not expression(step["if"], context)
 
 
 @pytest.mark.parametrize("skip_device_tests,returncode", [("true", 0), ("false", 1)])
@@ -1201,6 +1227,7 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
     assert set(config["jobs"]) == {"cpu-unit-tests"}
     cpu = config["jobs"]["cpu-unit-tests"]
     assert cpu["runs-on"] == "ubuntu-latest"
+    assert cpu["timeout-minutes"] == 45
     assert cpu["strategy"]["matrix"]["python-version"] == [
         "3.10",
         "3.11",
@@ -1219,9 +1246,25 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
             assert step["run"] == (
                 "python -m pip install --no-cache-dir -r requirements/dev.txt"
             )
+    pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
+    assert len(pytest_steps) == 2
+    cov_step = next(
+        step
+        for step in pytest_steps
+        if step.get("if") == "matrix.python-version == '3.11'"
+    )
+    plain_step = next(
+        step
+        for step in pytest_steps
+        if step.get("if") == "matrix.python-version != '3.11'"
+    )
+    assert "--cov=vllm_sail" in cov_step["run"]
+    assert "--cov-branch" in cov_step["run"]
+    assert "--cov" not in plain_step["run"]
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
+    assert coverage.get("if") == "matrix.python-version == '3.11'"
     assert coverage["with"]["override_commit"] == expected_ref
     assert coverage["with"]["override_pr"] == "${{ inputs.pr_number }}"
     assert coverage["with"]["override_branch"] == (
@@ -1410,13 +1453,15 @@ def test_consumers_require_build_or_valid_reuse(build_jobs, build, run_id, sourc
 @pytest.mark.parametrize(
     "run_id,source", [("", ""), ("123", "a" * 40), ("999", ""), ("", "a" * 40)]
 )
+@pytest.mark.parametrize("upstream_reuse_only", [False, True])
 def test_gate_executes_fail_closed_truth_table(
-    build_jobs, monkeypatch, states, run_id, source
+    build_jobs, monkeypatch, states, run_id, source, upstream_reuse_only
 ):
     step = build_jobs["gate"]["steps"][0]
     context = {
         "inputs.skip_ppu": False,
         "inputs.skip_device_tests": False,
+        "inputs.upstream_reuse_only": upstream_reuse_only,
         "inputs.existing_build_run_id": run_id,
         "inputs.wheel_source_sha": source,
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
@@ -1451,10 +1496,11 @@ def test_gate_executes_fail_closed_truth_table(
     except SystemExit as error:
         assert error.code
         passed = False
+    other_lanes = "skipped" if upstream_reuse_only else "success"
     expected = (
         states[0] == "success"
         or (states[0] == "skipped" and bool(run_id) and bool(source))
-    ) and states[1:] == ("success", "success", "success")
+    ) and states[1:] == (other_lanes, other_lanes, "success")
     assert passed is expected
 
 
@@ -1880,6 +1926,7 @@ def test_accuracy_nightly_routes_selected_models(
                     "github.ref": "refs/heads/main",
                     "github.event_name": event,
                     "inputs.models": models,
+                    "inputs.notify": True,
                     "needs.select.result": "failure",
                     "needs.select.outputs.full_run": "true",
                 },
@@ -1907,12 +1954,31 @@ def test_accuracy_nightly_routes_selected_models(
     context.update(
         {
             "inputs.models": models,
+            "inputs.notify": True,
             "needs.select.outputs.full_run": values.get("full_run", ""),
         }
     )
     full_selection = legacy_cases is None or recipe_slugs == ""
     assert values["full_run"] == str(full_selection).lower()
     assert bool(expression(jobs["notify-summary"]["if"], context)) == full_selection
+    if event == "workflow_dispatch" and full_selection:
+        assert (
+            bool(
+                expression(
+                    jobs["notify-summary"]["if"], {**context, "inputs.notify": False}
+                )
+            )
+            is False
+        )
+        assert (
+            bool(
+                expression(
+                    jobs["notify-summary"]["if"],
+                    {k: v for k, v in context.items() if k != "inputs.notify"},
+                )
+            )
+            is False
+        )
     assert expression(jobs["accuracy"]["if"], context) == (legacy_cases != [])
     assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
         models.strip() == "light_perf:deepseek-v4.1-flash"
@@ -2008,8 +2074,13 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         context["steps.publish-light-perf.outputs.status"] = status
         assert expression(upload["if"], context)
         assert expression(gate["if"], context) == (status == "fail")
-    assert expression(job["timeout-minutes"], {"inputs.light_perf": True}) == 60
-    assert expression(job["timeout-minutes"], {"inputs.light_perf": False}) == 240
+    worker = next(s for s in steps if s.get("id") == "recipe")["with"]
+    assert 180 <= worker["timeout_minutes"] <= 240
+    assert 90 <= worker["execution_timeout_minutes"] <= 120
+    assert (
+        job["timeout-minutes"]
+        > worker["timeout_minutes"] + worker["execution_timeout_minutes"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -2030,19 +2101,30 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
         "github.ref": "refs/heads/main",
         "github.event_name": event,
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
+        "inputs.notify": True,
         "needs.select.result": selection,
     }
     assert bool(expression(notify["if"], context)) == expected
 
 
 @pytest.mark.parametrize(
-    ("repository", "ref", "event", "disabled", "selection", "full_run", "expected"),
+    (
+        "repository",
+        "ref",
+        "event",
+        "disabled",
+        "notify_input",
+        "selection",
+        "full_run",
+        "expected",
+    ),
     [
         (
             "vllm-project/vllm-sail",
             "refs/heads/main",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             True,
@@ -2052,6 +2134,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.34.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             True,
@@ -2061,6 +2144,47 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.35.0",
             "workflow_dispatch",
             "false",
+            True,
+            "success",
+            "true",
+            True,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/releases/v0.34.0",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/releases/v0.35.0",
+            "workflow_dispatch",
+            "false",
+            False,
+            "success",
+            "true",
+            False,
+        ),
+        (
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "schedule",
+            "false",
+            False,
             "success",
             "true",
             True,
@@ -2070,6 +2194,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/ci/deepseek-v41-forward-perf",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2079,6 +2204,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/feat/test",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2088,6 +2214,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases-preview",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2097,6 +2224,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/main",
             "schedule",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2106,6 +2234,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/main",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2115,6 +2244,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/tags/v1.0.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2124,6 +2254,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
             "refs/heads/releases/v0.34.0",
             "workflow_dispatch",
             "false",
+            True,
             "success",
             "true",
             False,
@@ -2131,7 +2262,7 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
     ],
 )
 def test_accuracy_nightly_notification_requires_official_repo_and_branch(
-    repository, ref, event, disabled, selection, full_run, expected
+    repository, ref, event, disabled, notify_input, selection, full_run, expected
 ):
     notify = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]
     context = {
@@ -2139,6 +2270,7 @@ def test_accuracy_nightly_notification_requires_official_repo_and_branch(
         "github.ref": ref,
         "github.event_name": event,
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
+        "inputs.notify": notify_input,
         "needs.select.result": selection,
         "needs.select.outputs.full_run": full_run,
     }
@@ -2284,6 +2416,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "image_tag",
         "image_digest",
         "skip_wheel_build",
+        "notify",
     }
     for name, spec in inputs.items():
         default = str(spec.get("default", ""))
@@ -2415,6 +2548,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "github.event_name": "workflow_dispatch",
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
         "inputs.skip_wheel_build": True,
+        "inputs.notify": True,
         "needs.select.result": "success",
         "needs.build.result": "skipped",
         "needs.resolve-image.result": "success",
@@ -2428,6 +2562,12 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     assert expression(jobs["recipe-model-sanity"]["if"], prebuilt_ctx) is True
 
     assert expression(jobs["notify-summary"]["if"], prebuilt_ctx) is True
+    assert (
+        expression(
+            jobs["notify-summary"]["if"], {**prebuilt_ctx, "inputs.notify": False}
+        )
+        is False
+    )
 
     # Verify GitHub Actions truthiness for skip_wheel_build ternary expressions
     # across caller and leaf workflows ('' is falsy, so `true && '' || x` would break).
@@ -2474,7 +2614,10 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         assert (
             expression(acc_run["env"]["PPU_CI_WHEEL_SOURCE_SHA"], expr_ctx) == exp_sha
         )
-        assert expression(rec_run["env"]["PPU_CI_WHEELS_DIR"], expr_ctx) == exp_wheels
+        download = next(
+            s for s in rec_leaf if s.get("uses") == "actions/download-artifact@v4"
+        )
+        assert expression(download["if"], expr_ctx) is (not skip)
         assert (
             expression(rec_run["env"]["PPU_CI_WHEEL_SOURCE_SHA"], expr_ctx) == exp_sha
         )
@@ -2550,7 +2693,20 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     # and passes that single digest to every legacy and Recipe model job.
     resolve_job = jobs["resolve-image"]
     assert resolve_job["needs"] == "select"
-    assert resolve_job["runs-on"] == "8-ppu-m890p"
+    assert resolve_job["runs-on"] == "sail-cluster"
+    assert resolve_job["container"] == {
+        "image": "ghcr.io/actions/actions-runner:latest"
+    }
+    assert resolve_job["defaults"]["run"]["shell"] == "bash"
+    assert resolve_job["outputs"] == {
+        "image_digest": "${{ steps.resolve.outputs.image_digest }}"
+    }
+    tools = next(
+        s
+        for s in resolve_job["steps"]
+        if s.get("uses", "").startswith("actions/setup-python@")
+    )
+    assert tools["with"]["python-version"] == "3.11"
     resolve_checkout = checkouts(resolve_job)[0]
     assert resolve_checkout["with"]["ref"] == "${{ github.sha }}"
     assert resolve_checkout["with"]["sparse-checkout"] == "scripts/ci"
@@ -2568,14 +2724,24 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         assert bool(expression(resolve_job["if"], ctx)) is expected
 
     pin_step = next(s for s in resolve_job["steps"] if s.get("id") == "resolve")
+    assert (
+        pin_step["env"]["PPU_CI_RUNTIME_VERSION"]
+        == "${{ needs.select.outputs.version }}"
+    )
+    assert (
+        pin_step["env"]["PPU_CI_RUNTIME_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
+    )
+    assert "--resolve-image --github-output" in pin_step["run"]
+    assert "ppu_runtime_image.sh" not in pin_step["run"]
+    assert "docker" not in pin_step["run"]
+    assert not any("cluster-run" in s.get("uses", "") for s in resolve_job["steps"])
     fake_trusted = tmp_path / "trusted"
     (fake_trusted / "scripts/ci").mkdir(parents=True)
     expected_digest = "sha256:" + "f" * 64
-    (fake_trusted / "scripts/ci/ppu_runtime_image.sh").write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'printf "@{expected_digest}\\n" >"${{PPU_CI_RUNTIME_DIGEST_OUT:?}}"\n'
-        f'printf "sha256:{"1" * 64}\\n"\n',
+    (fake_trusted / "scripts/ci/ppu_ci_images.py").write_text(
+        "import os, pathlib, sys\n"
+        "assert sys.argv[1:] == ['--resolve-image', '--github-output', os.environ['GITHUB_OUTPUT']]\n"
+        f"pathlib.Path(os.environ['GITHUB_OUTPUT']).write_text('image_digest={expected_digest}\\n')\n",
         encoding="utf-8",
     )
     gh_out = tmp_path / "resolve-output"
@@ -2642,6 +2808,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
             assert expression(group_expr, context) == f"accuracy-nightly-{version}"
             assert expression(wf["env"]["NIGHTLY_VERSION"], context) == version
             dispatch = jobs["dispatch-release"]
+            assert "-f notify=true" in dispatch["steps"][0]["run"]
             assert bool(expression(dispatch["if"], context)) is (
                 event == "schedule" and version == "main"
             )
@@ -2904,7 +3071,12 @@ def test_recipe_retention_and_publication(
     )
     assert upload["with"]["path"] == "${{ steps.runtime.outputs.public }}/summary.json"
     assert steps.index(runtime) < steps.index(retain) < steps.index(publish)
-    assert retain["if"] == "always() && steps.runtime.outcome == 'success'"
+    assert "steps.runtime.outcome == 'success'" in retain["if"]
+    if tier == "model_sanity":
+        assert (
+            "steps.verify-trusted.outcome == 'success'" in retain["if"]
+            and "steps.tools.outcome == 'success'" in retain["if"]
+        )
     if tier == "model_sanity":
         light_perf = config[True]["workflow_call"]["inputs"]["light_perf"]
         assert light_perf["type"] == "boolean"
@@ -2989,98 +3161,76 @@ def test_recipe_retention_and_publication(
             "private": str(retention_root),
         }
 
-    if leaf_name == "_ppu-recipe-fast-sanity.yaml":
-        assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
-        assert runtime["with"]["namespace"] == "ppu-sched"
-        assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
-        assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
-        collect = next(
-            step
-            for step in steps
-            if step.get("name") == "Collect and validate K8s pod artifacts"
-        )
-        assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
-        import base64
-        import io
-        import tarfile
+    assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
+    assert runtime["with"]["namespace"] == "ppu-sched"
+    assert "ZW-M890P" in runtime["with"]["node_selector"]
+    assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    collect = next(
+        step
+        for step in steps
+        if step.get("name") == "Collect and validate K8s pod artifacts"
+    )
+    assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
+    import base64
+    import io
+    import tarfile
 
-        buf = io.BytesIO()
-        files_to_pack = {
-            "results/summary.json": (json.dumps(private_summary) + "\n").encode(
-                "utf-8"
-            ),
-            "provenance.json": b"private provenance",
-        }
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for rel_name, payload in files_to_pack.items():
-                ti = tarfile.TarInfo(name=rel_name)
-                ti.size = len(payload)
-                ti.mode = 0o600
-                tf.addfile(ti, io.BytesIO(payload))
-        raw_tar = buf.getvalue()
-        nonce = "0123456789abcdef0123456789abcdef"
-        digest = hashlib.sha256(raw_tar).hexdigest()
-        b64 = base64.b64encode(raw_tar).decode("ascii")
-        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
-        bundle_lines = [
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
-            *[
-                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
-                for idx, chunk in enumerate(chunks)
-            ],
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
-        ]
+    buf = io.BytesIO()
+    files_to_pack = {
+        "results/summary.json": (json.dumps(private_summary) + "\n").encode("utf-8"),
+        "provenance.json": b"private provenance",
+        "runtime-fingerprint.json": b"{}",
+    }
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel_name, payload in files_to_pack.items():
+            ti = tarfile.TarInfo(name=rel_name)
+            ti.size = len(payload)
+            ti.mode = 0o600
+            tf.addfile(ti, io.BytesIO(payload))
+    raw_tar = buf.getvalue()
+    nonce = "0123456789abcdef0123456789abcdef"
+    digest = hashlib.sha256(raw_tar).hexdigest()
+    b64 = base64.b64encode(raw_tar).decode("ascii")
+    chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
+    bundle_lines = [
+        f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
+        *[
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+            for idx, chunk in enumerate(chunks)
+        ],
+        f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
+    ]
 
-        k8s_log_dir = tmp_path / "k8s_logs"
-        (k8s_log_dir / "_setup").mkdir(parents=True)
-        (k8s_log_dir / "job-1").mkdir(parents=True)
-        (k8s_log_dir / "_setup" / "setup-101-2.log").write_text(
-            "synthetic-private-stdout\n", encoding="utf-8"
-        )
-        (k8s_log_dir / "job-1" / "stage.log").write_text(
-            "synthetic-private-stderr\n", encoding="utf-8"
-        )
-        (k8s_log_dir / "job-1" / "monitor.log").write_text(
-            f"[worker-0] {retention_root}\n" + "\n".join(bundle_lines) + "\n",
-            encoding="utf-8",
-        )
-        collect_result = subprocess.run(
-            ["bash", "-e", "-c", collect["run"]],
-            env={
-                **os.environ,
-                "ARTIFACT_MODE": "recipe-sanity",
-                "ART_NONCE": nonce,
-                "WORKER_OUTCOME": "failure" if exit_code else "success",
-                "PPU_CI_ARTIFACT_DIR": str(private_dir),
-                "LOG_DIR": str(k8s_log_dir),
-                "JOB_NAME": "job-1",
-            },
-            capture_output=True,
-            text=True,
-        )
-        assert collect_result.returncode == 0, collect_result.stderr
-    else:
-        launcher_path = tmp_path / "scripts/ci/ppu_runtime_container.sh"
-        launcher_path.parent.mkdir(parents=True)
-        launcher_path.write_text(
-            'echo "synthetic-private-stdout"\necho "synthetic-private-stderr" >&2\n'
-            'mkdir "$PPU_CI_ARTIFACT_DIR/results"\n'
-            'printf "%s\\n" "$FAKE_PRIVATE_SUMMARY" > "$PPU_CI_ARTIFACT_DIR/results/summary.json"\n'
-            f"exit {exit_code}\n"
-        )
-        launch_result = subprocess.run(
-            ["bash", "-e", "-c", runtime["run"]],
-            env={
-                **os.environ,
-                "PPU_CI_SOURCE_DIR": str(tmp_path),
-                "PPU_CI_ARTIFACT_DIR": str(private_dir),
-                "FAKE_PRIVATE_SUMMARY": json.dumps(private_summary),
-            },
-            capture_output=True,
-            text=True,
-        )
-        assert launch_result.returncode == exit_code
-        assert not launch_result.stdout and not launch_result.stderr
+    k8s_log_dir = tmp_path / "k8s_logs"
+    (k8s_log_dir / "_setup").mkdir(parents=True)
+    (k8s_log_dir / "job-1").mkdir(parents=True)
+    (k8s_log_dir / "_setup" / "setup-101-2.log").write_text(
+        "synthetic-private-stdout\n", encoding="utf-8"
+    )
+    (k8s_log_dir / "job-1" / "stage.log").write_text(
+        "synthetic-private-stderr\n", encoding="utf-8"
+    )
+    (k8s_log_dir / "job-1" / "monitor.log").write_text(
+        f"[worker-0] {retention_root}\n" + "\n".join(bundle_lines) + "\n",
+        encoding="utf-8",
+    )
+    collect_result = subprocess.run(
+        ["bash", "-e", "-c", collect["run"]],
+        env={
+            **os.environ,
+            "TRUSTED_DIR": str(ROOT),
+            "TIER": tier,
+            "ARTIFACT_MODE": "recipe-sanity",
+            "ART_NONCE": nonce,
+            "WORKER_OUTCOME": "failure" if exit_code else "success",
+            "PPU_CI_ARTIFACT_DIR": str(private_dir),
+            "LOG_DIR": str(k8s_log_dir),
+            "JOB_NAME": "job-1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert collect_result.returncode == 0, collect_result.stderr
     assert (private_dir / "launcher.log").read_text().splitlines() == [
         "synthetic-private-stdout",
         "synthetic-private-stderr",
@@ -3093,6 +3243,7 @@ def test_recipe_retention_and_publication(
         (private_dir / "provenance.json").write_text("private provenance")
     retained_sources = {
         "summary.json": results_dir / "summary.json",
+        "runtime-fingerprint.json": private_dir / "runtime-fingerprint.json",
         "provenance.json": private_dir / "provenance.json",
         "launcher.log": private_dir / "launcher.log",
     }
@@ -3594,9 +3745,13 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     assert "github.run_attempt" in upload["with"]["name"]
     jobs = workflow("ppu-build-and-test.yaml")["jobs"]
     runtime_ok = "needs.runtime-image.result == 'success' &&"
-    assert jobs["upstream-reuse"]["if"] == jobs["pin-unit-tests"]["if"].replace(
-        runtime_ok,
-        runtime_ok + " needs.runtime-image.outputs.upstream_reuse == 'true' &&",
+    assert jobs["upstream-reuse"]["if"] == (
+        jobs["pin-unit-tests"]["if"]
+        .replace(" !inputs.upstream_reuse_only &&", "")
+        .replace(
+            runtime_ok,
+            runtime_ok + " needs.runtime-image.outputs.upstream_reuse == 'true' &&",
+        )
     )
 
 
@@ -3752,6 +3907,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"' in text
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
+    assert "python -m pytest tests/ut/test_upstream_reuse_harness.py -q" in text
     for arg in (
         "tests/upstream_reuse -q -rs -m upstream_source",
         "--require-upstream-source --strict-upstream-reuse",
@@ -4410,7 +4566,16 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     # Smoke-execute the workflow step shell block against a synthetic git repo with legacy-only change.
     repo = tmp_path / "repo"
     (repo / "scripts/ci").mkdir(parents=True)
-    (repo / "tests/e2e/models").mkdir(parents=True)
+    shutil.copytree(
+        ROOT / "tests/e2e/models/_golden", repo / "tests/e2e/models/_golden"
+    )
+    for path in (
+        "tests/__init__.py",
+        "tests/e2e/models/__init__.py",
+        "tests/e2e/models/_accuracy_gate.py",
+        "tests/e2e/models/_offline_runner.py",
+    ):
+        shutil.copy2(ROOT / path, repo / path)
     shutil.copytree(ROOT / "tests/ppu", repo / "tests/ppu")
     shutil.copytree(ROOT / "recipes", repo / "recipes")
     shutil.copy2(ROOT / "scripts/ci/ppu_recipe.py", repo / "scripts/ci/ppu_recipe.py")
@@ -5224,10 +5389,10 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         )
         assert trusted_checkout["uses"].startswith("actions/checkout@")
         assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
-        assert (
-            trusted_checkout["with"]["sparse-checkout"]
-            == "scripts/ci/ppu_k8s_pod_entrypoint.sh"
-        )
+        trusted_files = ["scripts/ci/ppu_k8s_pod_entrypoint.sh"]
+        if mode == "pin-ut":
+            trusted_files.append("scripts/ci/ppu_recipe_retention.py")
+        assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
         assert trusted_checkout["with"]["persist-credentials"] is False
 
         trusted_verify = next(
@@ -5315,7 +5480,6 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
 
     non_pr_device_jobs = [
         ("_ppu-accuracy-tests.yaml", "accuracy"),
-        ("_ppu-recipe-model-sanity.yaml", "sanity"),
         ("_ppu-kernel-perf.yaml", "kernel-perf"),
         ("_ppu-ops-tests.yaml", "ops-tests"),
     ]
@@ -5418,6 +5582,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(log_dir),
@@ -5588,6 +5753,106 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     )
     assert res_conflict.returncode != 0
     assert not any(art_conflict.rglob("*"))
+
+
+@pytest.mark.parametrize("case", ["worker", "monitor", "setup", "unset", "symlink"])
+def test_k8s_pin_ut_retains_failure_logs(tmp_path, case):
+    steps = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]["steps"]
+    retain_pos = next(
+        i
+        for i, step in enumerate(steps)
+        if step["name"] == "Retain private pin UT failure logs"
+    )
+    retain = steps[retain_pos]
+    assert steps[retain_pos - 1]["id"] == "collect"
+    upload = steps[retain_pos + 1]
+    assert upload["name"] == "Upload pin UT diagnostics"
+    assert "log_dir" not in upload["with"]["path"]
+    assert "always()" in retain["if"]
+    assert "steps.verify-trusted.outcome == 'success'" in retain["if"]
+    assert "steps.cluster.outcome == 'failure'" in retain["if"]
+    assert "steps.collect.outcome == 'failure'" in retain["if"]
+
+    artifacts = tmp_path / "artifacts"
+    log_dir = tmp_path / "logs"
+    setup = log_dir / "_setup"
+    job_dir = log_dir / "cluster-pin-ut"
+    retention_root = tmp_path / "private-retention"
+    for directory in (artifacts, log_dir, setup, job_dir, retention_root):
+        directory.mkdir(mode=0o700)
+    message = "AssertionError: the pin UT pod requires a PPU driver/device\n"
+    setup_log = setup / "setup-101-2.log"
+    setup_log.write_text("setup finished\n", encoding="utf-8")
+    expected_logs = {setup_log.name: setup_log.read_text()}
+    monitor = job_dir / "monitor.log"
+    if case == "worker":
+        (artifacts / "environment.log").write_text(message, encoding="utf-8")
+        (artifacts / "pin-ut.xml").write_text("<testsuite/>", encoding="utf-8")
+        monitor.write_text("[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK\n")
+        expected_logs["environment.log"] = message
+    elif case == "monitor":
+        expected_logs[monitor.name] = (
+            "worker failed before results could be produced\nretry \n"
+        )
+        monitor.write_text(
+            "worker failed before results could be produced\n"
+            "[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 0 ZGF0YQ==\n"
+            "retry SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 1 ZGF0YQ==\n"
+        )
+    elif case == "symlink":
+        monitor.symlink_to(setup_log)
+    for name in ("submit.log", "unlisted.log"):
+        (job_dir / name).write_text("private cluster log\n")
+    if case != "setup":
+        expected_logs["submit.log"] = "private cluster log\n"
+    else:
+        shutil.rmtree(job_dir)
+        (setup / "cleanup.log").write_text("cleanup after failed setup\n")
+        expected_logs["cleanup.log"] = "cleanup after failed setup\n"
+
+    outputs = tmp_path / "github-output"
+    env = {
+        **os.environ,
+        "TRUSTED_DIR": str(ROOT),
+        "PPU_CI_SOURCE_SHA": "a" * 40,
+        "PPU_CI_ARTIFACT_DIR": str(artifacts),
+        "LOG_DIR": str(log_dir),
+        "JOB_NAME": job_dir.name if case not in ("setup", "monitor") else "",
+        "PPU_CI_PRIVATE_RESULTS_ROOT": "" if case == "unset" else str(retention_root),
+        "TIER": retain["env"]["TIER"],
+        "MODEL_KEY": retain["env"]["MODEL_KEY"],
+        "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+        "GITHUB_WORKSPACE": str(tmp_path / "workspace"),
+        "GITHUB_RUN_ID": "101",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(outputs),
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", retain["run"]], env=env, capture_output=True, text=True
+    )
+    status = {"symlink": "failed", "unset": "not_configured"}.get(case, "retained")
+    assert result.returncode == (1 if status == "failed" else 0), result.stderr
+    assert outputs.read_text() == f"retention={status}\n"
+    assert str(retention_root) not in result.stdout + result.stderr
+    assert message.strip() not in result.stdout + result.stderr
+
+    destination = retention_root / "vllm-sail" / "101-2" / "pin_ut" / "main-verified"
+    if status != "retained":
+        assert not destination.exists()
+        return
+    assert {path.name for path in destination.iterdir()} == {
+        *expected_logs,
+        "index.json",
+    }
+    index = json.loads((destination / "index.json").read_text())
+    assert index["files"] == {
+        name: hashlib.sha256(value.encode()).hexdigest()
+        for name, value in expected_logs.items()
+    }
+    for name, value in expected_logs.items():
+        assert (destination / name).read_text() == value
+        assert stat.S_IMODE((destination / name).stat().st_mode) == 0o600
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
 
 
 def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(
@@ -5847,6 +6112,7 @@ def test_recipe_fast_sanity_publish_fails_closed_when_artifact_collection_fails(
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(logs.parent),
@@ -5972,6 +6238,7 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
+                "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(logs.parent),
@@ -6020,3 +6287,92 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
         assert fp_id["runtime_image_digest"] is None
         assert prov_id["runtime_image_id"] == config_sha
         assert "runtime_image_digest" not in prov_id
+
+
+def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path):
+    sanity_steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    tools = next(s for s in sanity_steps if s.get("id") == "tools")
+    runtime_image = next(s for s in sanity_steps if s.get("id") == "runtime-image")
+    retain = next(s for s in sanity_steps if s.get("id") == "retain")
+    publish = next(s for s in sanity_steps if s.get("id") == "publish")
+    candidate = next(s for s in sanity_steps if s.get("id") == "candidate")
+    enforce = next(
+        s for s in sanity_steps if s.get("name") == "Enforce model sanity verdict"
+    )
+    resolve_step = next(
+        s
+        for s in workflow("ppu-accuracy-nightly.yaml")["jobs"]["resolve-image"]["steps"]
+        if s.get("id") == "resolve"
+    )
+
+    assert tools["with"]["update-environment"] is False
+    assert candidate["env"]["PYTHON_BIN"] == "${{ steps.tools.outputs.python-path }}"
+
+    for step in (runtime_image, resolve_step):
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO"] == ""
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO_V034"] == ""
+
+    base_ctx = {
+        "steps.runtime.outcome": "success",
+        "steps.verify-trusted.outcome": "success",
+        "steps.tools.outcome": "success",
+        "steps.collect.outcome": "success",
+    }
+    assert (
+        expression(retain["if"], {**base_ctx, "steps.recipe.outcome": "skipped"})
+        is False
+    )
+    for recipe_outcome in ("success", "failure", "cancelled"):
+        assert (
+            expression(
+                retain["if"], {**base_ctx, "steps.recipe.outcome": recipe_outcome}
+            )
+            is True
+        )
+    assert (
+        expression(
+            retain["if"],
+            {
+                **base_ctx,
+                "steps.recipe.outcome": "skipped",
+                "steps.collect.outcome": "failure",
+            },
+        )
+        is True
+    )
+
+    private_dir = tmp_path / "private"
+    public_dir = tmp_path / "public"
+    private_dir.mkdir()
+    public_dir.mkdir()
+    summary_md = tmp_path / "summary.md"
+    pub = subprocess.run(
+        ["bash", "-e", "-c", publish["run"]],
+        env={
+            **os.environ,
+            "RECIPE_OUTCOME": "skipped",
+            "RETENTION_OUTCOME": "skipped",
+            "RETENTION": "",
+            "MODEL_KEY": "glm-5.3-flash",
+            "PRIVATE_DIR": str(private_dir),
+            "PUBLIC_DIR": str(public_dir),
+            "GITHUB_STEP_SUMMARY": str(summary_md),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Recipe sanity: not_run\nretention: not_configured\n" in pub.stdout
+    published = json.loads((public_dir / "summary.json").read_text(encoding="utf-8"))
+    assert published["status"] == "not_run"
+    assert published["retention"] == "not_configured"
+    assert (
+        expression(
+            enforce["if"],
+            {
+                "steps.publish.outcome": "success",
+                "steps.publish.outputs.status": "not_run",
+            },
+        )
+        is True
+    )
