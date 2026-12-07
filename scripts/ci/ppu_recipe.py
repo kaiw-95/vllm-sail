@@ -74,6 +74,7 @@ POLICY_TIERS = frozenset(
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -449,7 +450,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -5844,8 +5845,8 @@ def model_sanity_has_accuracy_golden(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
-    # The model_sanity selector and runner currently target M890.
-    golden = accuracy.golden_filename(resolved["golden_model_key"], "890p")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
     return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
 
 
@@ -5934,9 +5935,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     ).as_posix()
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
+    hard_gated_810e_policies: set[str] = set()
 
     fast_rows: list[list[str]] = []
-    for entry, _replaces, resolved in select._recipe_entries("", "fast_sanity"):
+    for entry, _replaces, resolved in select._recipe_entries(
+        "", "fast_sanity", hardware=None
+    ):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5950,6 +5954,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             else "PR on-change"
         )
         gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
+        if pr_mode == "PR core" and resolved["hardware"] == "zhenwu_810e":
+            hard_gated_810e_policies.add(entry["key"])
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5967,7 +5973,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     nightly_rows: list[list[str]] = []
-    for entry, replaces, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, replaces, resolved in select._recipe_entries(
+        "", "model_sanity", hardware=None
+    ):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5979,6 +5987,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         gates.add("model_sanity")
         if model_sanity_has_accuracy_golden(pol_doc, resolved):
             gates.add("nightly_golden")
+            if resolved["hardware"] == "zhenwu_810e":
+                hard_gated_810e_policies.add(entry["key"])
         replaces_text = (
             ", ".join(_md_code(case_id) for case_id in replaces)
             if replaces
@@ -6087,6 +6097,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
         "",
         *_render_ci_coverage_summary(catalog_gates),
+        *(
+            [
+                "",
+                f"Zhenwu 810E has **{len(hard_gated_810e_policies)} hard-gated policies** "
+                "when counting each policy once, even if its PR and Nightly presets differ.",
+            ]
+            if hard_gated_810e_policies
+            else []
+        ),
         "",
         "## Configuration Resolution Rules",
         "",

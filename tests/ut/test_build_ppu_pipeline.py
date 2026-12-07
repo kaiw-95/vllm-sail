@@ -495,6 +495,24 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             if step.get("name") == "Set the CI runtime image"
         )
         if name in trusted_checkout_workflows:
+            if name == "_ppu-recipe-model-sanity.yaml":
+                assert set_image["id"] == "runtime-image"
+                assert (
+                    'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image'
+                    in set_image["run"]
+                )
+                assert (
+                    set_image["env"]["TRUSTED_DIR"]
+                    == "${{ steps.runtime.outputs.trusted }}"
+                )
+                assert any(
+                    s.get("with", {}).get("ref") == "${{ github.sha }}"
+                    and s["with"].get("path")
+                    == "${{ steps.runtime.outputs.trusted_rel }}"
+                    and s["with"].get("persist-credentials") is False
+                    for s in job_with_image["steps"]
+                )
+                continue
             assert set_image["if"] == "github.event_name != 'pull_request'"
             trusted_checkout = next(
                 step
@@ -546,7 +564,16 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     )
     assert "secrets" not in build_job
     for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
-        assert "image" not in pipeline["jobs"][job]["with"]
+        assert not {"image", "runtime_image"} & pipeline["jobs"][job]["with"].keys()
+    fast_inputs = yaml.safe_load(
+        (WORKFLOW.parent / "_ppu-recipe-fast-sanity.yaml").read_text()
+    )[True]["workflow_call"]["inputs"]
+    assert fast_inputs["hardware"] == {
+        "description": "Hardware target for the recipe matrix",
+        "type": "string",
+        "default": "zhenwu_m890",
+    }
+    assert not {"tier", "runtime_image", "skip_wheel_build"} & fast_inputs.keys()
     for name in (
         "_ppu-pin-ut.yaml",
         "_ppu-model-tests.yaml",
