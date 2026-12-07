@@ -53,7 +53,7 @@ variants:
   default:
     label: FP8-Channelwise
     sources:
-      huggingface: T-HEAD/Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken
+      modelscope: T-HEAD/Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: fp8
     extra_args: []
     extra_env: {}

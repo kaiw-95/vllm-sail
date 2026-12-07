@@ -413,6 +413,7 @@ def _is_model_scoped_test_asset(path: str) -> bool:
         path.startswith(
             (
                 "recipes/models/",
+                "tests/ppu/recipes/",
                 "tests/ppu/policy/models/",
                 "tests/ppu/policy/probes/",
             )

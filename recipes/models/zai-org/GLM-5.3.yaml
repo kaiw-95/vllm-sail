@@ -74,7 +74,6 @@ variants:
   fp8:
     label: FP8-Channelwise
     sources:
-      huggingface: zai-org/GLM-5.3
       modelscope: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
     precision: fp8
     hardware: zhenwu_m890

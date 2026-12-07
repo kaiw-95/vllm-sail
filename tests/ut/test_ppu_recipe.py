@@ -6650,6 +6650,36 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     benign_tag.unlink()
 
 
+def test_resolved_command_diff_matches_recipes_across_layouts(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    head_dir = tmp_path / "head"
+    model_path = "Qwen/Qwen3.8-27B.yaml"
+    base_path = base_dir / "tests/ppu/recipes" / model_path
+    head_path = head_dir / "recipes/models" / model_path
+    for path in (base_path, head_path):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(RECIPES_DIR / model_path, path)
+
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    assert "No resolved argv, env, or tier changes" in diff
+    assert "| Target |" not in diff
+
+    recipe = yaml.safe_load(head_path.read_text())
+    recipe["variants"]["tp1"]["extra_args"].extend(["--max-model-len", "8192"])
+    head_path.write_text(yaml.safe_dump(recipe))
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    rows = [line for line in diff.splitlines() if line.startswith("| `")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert f"`recipes/models/{model_path} (tp1, zhenwu_m890, baseline)`" in row
+    assert "`- --max-model-len 16384`" in row
+    assert "`+ --max-model-len 8192`" in row
+
+
 def test_resolved_command_diff_and_pr_template(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -8577,12 +8607,25 @@ def test_export_recipe_bundle_v1_structure_and_ci_only_filtering(
 
     full_bundle = ppu_recipe.export_recipe_bundle(include_ci_only=True)
     full_qwen27b = {m["model_id"]: m for m in full_bundle["models"]}["Qwen/Qwen3.8-27B"]
-    assert {v["name"] for v in full_qwen27b["variants"]} == {"default", "tp1"}
+    full_qwen_variants = {v["name"]: v for v in full_qwen27b["variants"]}
+    assert full_qwen_variants.keys() == {"default", "tp1"}
+    assert full_qwen_variants["tp1"]["sources"] == qwen27b["variants"][0]["sources"]
+
+    kimi_id = "moonshotai/Kimi-K3"
+    assert [v["name"] for v in by_id[kimi_id]["variants"]] == ["default"]
+    full_kimi = next(m for m in full_bundle["models"] if m["model_id"] == kimi_id)
+    kimi_int8 = next(v for v in full_kimi["variants"] if v["name"] == "w4a8_int8")
+    assert kimi_int8["doc_tier"] == "ci_only"
+    assert kimi_int8["sources"] == {}
 
     # GLM-5.3 carries public sources and pd_router metadata on pd_prefill.
     glm = by_id["zai-org/GLM-5.3"]
     assert glm["meta"]["title"] == "GLM-5.3"
     assert glm["meta"]["provider"] == "GLM"
+    glm_fp8 = next(v for v in glm["variants"] if v["name"] == "fp8")
+    assert glm_fp8["sources"] == {
+        "modelscope": "T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    }
     pd_prefill = [e for e in glm["entries"] if e["preset"] == "pd_prefill"]
     assert pd_prefill
     assert pd_prefill[0]["pd_router"]["kind"] == "vllm_router"

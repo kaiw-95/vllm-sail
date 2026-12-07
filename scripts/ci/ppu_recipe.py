@@ -6522,6 +6522,7 @@ def _collect_resolved_diff_entries(
                 key=lambda p: p.relative_to(snapshot_root).as_posix(),
             ):
                 rec_rel = rec_path.relative_to(snapshot_root).as_posix()
+                model_rel = rec_path.relative_to(recipes_dir).as_posix()
                 try:
                     rec_doc = _load_yaml(rec_path)
                     if (
@@ -6542,13 +6543,15 @@ def _collect_resolved_diff_entries(
                         tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
                         tier_str = ",".join(tiers) if tiers else "catalog"
                         preset_name = item["preset"] or "baseline"
-                        target_id = f"{rec_rel} ({item['variant']}, {item['hardware']}, {preset_name})"
+                        selector = (
+                            f"({item['variant']}, {item['hardware']}, {preset_name})"
+                        )
                         env = {
                             **resolved["server_env"],
                             **resolved.get("runtime_env", {}),
                         }
-                        entries[("recipe", target_id)] = {
-                            "label": target_id,
+                        entries[("recipe", f"{model_rel} {selector}")] = {
+                            "label": f"{rec_rel} {selector}",
                             "tier": tier_str,
                             "argv": list(resolved["argv"]),
                             "env": dict(sorted(env.items())),
@@ -6556,7 +6559,7 @@ def _collect_resolved_diff_entries(
                 except ValidationError as exc:
                     if strict:
                         raise
-                    entries[("recipe", f"{rec_rel} (error)")] = {
+                    entries[("recipe", f"{model_rel} (error)")] = {
                         "label": rec_rel,
                         "tier": "invalid",
                         "argv": [f"<unresolved: {_redact_error_text(str(exc))}>"],
@@ -6836,6 +6839,8 @@ def _default_sources_for_variant(
     raw_sources = vcfg.get("sources")
     if isinstance(raw_sources, Mapping) and raw_sources:
         return {str(k): str(v) for k, v in raw_sources.items()}
+    if vcfg.get("doc_tier") == "ci_only":
+        return {}
     return {"huggingface": eff_hf_id, "modelscope": eff_hf_id}
 
 
