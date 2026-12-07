@@ -12,7 +12,9 @@ def test_glm_shared_indexer_crosses_pipeline_boundary(monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("vllm")
     from vllm import platforms
+    from vllm.config import CompilationMode
     from vllm.distributed import parallel_state
+    from vllm.model_executor.models import deepseek_v2
 
     from vllm_sail.models.deepseek_v32 import model
 
@@ -38,12 +40,14 @@ def test_glm_shared_indexer_crosses_pipeline_boundary(monkeypatch):
             eplb_config=SimpleNamespace(num_redundant_experts=0),
         ),
         quant_config=None,
-        attention_config=None,
         speculative_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
     )
     seen = []
 
     class Decoder(torch.nn.Module):
+        use_sequence_parallel_moe = False
+
         def forward(self, positions, states, residual, llama_4_scaling):
             return states, torch.zeros_like(states)
 
@@ -57,7 +61,8 @@ def test_glm_shared_indexer_crosses_pipeline_boundary(monkeypatch):
     )
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
     monkeypatch.setattr(model, "get_pp_group", lambda: group)
-    monkeypatch.setattr(model, "DeepseekV32DecoderLayer", decoder)
+    monkeypatch.setattr(deepseek_v2, "get_pp_group", lambda: group)
+    monkeypatch.setattr(model, "DeepseekV2DecoderLayer", decoder)
     backbone = model.GlmMoeDsaForCausalLM.model_cls(vllm_config=config, prefix="model")
     assert [kind for kind, _ in seen] == ["S", "F"]
     assert all(buffer is backbone.topk_indices_buffer for _, buffer in seen)
@@ -65,7 +70,6 @@ def test_glm_shared_indexer_crosses_pipeline_boundary(monkeypatch):
 
     incoming = backbone.make_empty_intermediate_tensors(3, torch.float32, "cpu")
     incoming["topk_indices"].fill_(17)
-    monkeypatch.setattr(model, "tensor_model_parallel_all_reduce", lambda rows: rows)
     result = backbone(None, torch.arange(3), incoming)
     assert result["topk_indices"].data_ptr() == backbone.topk_indices_buffer.data_ptr()
     torch.testing.assert_close(result["topk_indices"], incoming["topk_indices"])
@@ -106,43 +110,12 @@ def test_checkpoint_loads_split_indexer_and_skips_shared_and_draft_layers():
         torch.testing.assert_close(param, weights[name])
 
 
-@pytest.mark.parametrize("num_tokens", [1, 3])
-def test_sequence_parallel_gathers_full_mla_input(monkeypatch, num_tokens):
-    torch = pytest.importorskip("torch")
+def test_main_and_draft_use_legacy_decoder_for_backend_selection():
+    pytest.importorskip("torch")
     pytest.importorskip("vllm")
-    from vllm_sail.models.deepseek_v32 import model
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer
 
-    # Rank zero of TP2. One-token decode still needs a collective, and a
-    # three-token prefill has one padding row on rank one.
-    tokens = torch.arange(4, dtype=torch.float32).reshape(4, 1)
-    rows_per_rank = (num_tokens + 1) // 2
-    local_rows = tokens[:rows_per_rank]
+    from vllm_sail.models.deepseek_v32 import model, mtp
 
-    class Attention(torch.nn.Module):
-        def forward(self, positions, hidden_states, llama_4_scaling):
-            torch.testing.assert_close(hidden_states, tokens[:num_tokens])
-            return hidden_states
-
-    class AddNorm(torch.nn.Module):
-        def forward(self, hidden_states, residual):
-            return hidden_states + residual, residual
-
-    layer = model.DeepseekV32DecoderLayer.__new__(model.DeepseekV32DecoderLayer)
-    torch.nn.Module.__init__(layer)
-    layer.use_sequence_parallel = True
-    layer.input_layernorm = torch.nn.Identity()
-    layer.self_attn = Attention()
-    layer.post_attention_layernorm = AddNorm()
-    layer.mlp = torch.nn.Identity()
-    gathers = []
-
-    def gather(rows):
-        gathers.append(rows)
-        return torch.cat((rows, tokens[rows_per_rank : 2 * rows_per_rank]))
-
-    monkeypatch.setattr(model, "sp_all_gather", gather)
-    monkeypatch.setattr(model, "sp_reduce_scatter", lambda rows: rows[:rows_per_rank])
-    output, residual = layer(torch.arange(num_tokens), local_rows, None)
-    assert len(gathers) == 1
-    torch.testing.assert_close(output, local_rows * 2)
-    torch.testing.assert_close(residual, local_rows)
+    assert model.DeepseekV2DecoderLayer is DeepseekV2DecoderLayer
+    assert mtp.DeepseekV2DecoderLayer is DeepseekV2DecoderLayer

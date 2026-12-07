@@ -4,30 +4,24 @@
 
 import torch
 from torch import nn
-from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.layers.fused_embed_norm import make_input_embedding
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP, SharedHead
 from vllm.model_executor.models.deepseek_v2 import (
+    DeepseekV2DecoderLayer,
     DeepseekV2MixtureOfExperts,
     DeepseekV2MoE,
 )
-from vllm.model_executor.models.interfaces import SupportsPP, SupportsQuant
+from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import (
     get_fused_shared_expert_layers,
     get_spec_layer_idx_from_weight_name,
     make_empty_intermediate_tensors_factory,
     maybe_prefix,
-)
-from vllm.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_padding_mask,
-    sp_shard,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -35,8 +29,6 @@ from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
 )
-
-from .model import DeepseekV32DecoderLayer
 
 
 class DeepseekV32MultiTokenPredictorLayer(nn.Module):
@@ -53,7 +45,7 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
         self.shared_head = SharedHead(config, prefix, vllm_config.quant_config)
-        self.mtp_block = DeepseekV32DecoderLayer(
+        self.mtp_block = DeepseekV2DecoderLayer(
             vllm_config,
             prefix,
             config=config,
@@ -66,16 +58,10 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         embeds = torch.where(positions.unsqueeze(-1) == 0, 0, embeds)
         eh = torch.cat((self.enorm(embeds), self.hnorm(previous)), dim=-1)
-        if self.mtp_block.use_sequence_parallel:
-            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-                ctx = get_forward_context()
-                ctx.is_padding = sp_padding_mask(ctx.is_padding, eh)
-            eh = sp_shard(eh)
         hidden, residual = self.mtp_block(positions, self.eh_proj(eh), residual=None)
-        if self.mtp_block.use_sequence_parallel:
-            hidden = sp_all_gather(hidden + residual)[: positions.shape[0]]
-        else:
-            hidden = tensor_model_parallel_all_reduce(hidden) + residual
+        hidden = residual + hidden
+        if self.mtp_block.use_sequence_parallel_moe:
+            hidden = tensor_model_parallel_all_gather(hidden, 0)[: positions.shape[0]]
         # The proposer uses the first tensor for logits and recycles the second.
         return hidden, self.shared_head(hidden)
 
@@ -111,12 +97,10 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
                 )
             }
         )
-        self.embed_tokens = make_input_embedding(
+        self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
-            quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "embed_tokens"),
-            tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
         )
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
@@ -144,15 +128,11 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
 
 
 @support_torch_compile
-class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP, SupportsQuant):
-    packed_modules_mapping = {
-        "gate_up_proj": ["gate_proj", "up_proj"],
-        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-    }
-
+class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
+        self.quant_config = vllm_config.quant_config
         self.model = DeepseekV32MultiTokenPredictor(
             vllm_config, maybe_prefix(prefix, "model")
         )

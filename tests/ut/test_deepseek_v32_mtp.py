@@ -35,7 +35,7 @@ def draft(monkeypatch):
             index_group_builder,
         ):
             super().__init__()
-            self.use_sequence_parallel = False
+            self.use_sequence_parallel_moe = False
             self.mlp = torch.nn.Identity()
             self.self_attn = torch.nn.Module()
             self.self_attn.mla_attn = SimpleNamespace(
@@ -60,15 +60,12 @@ def draft(monkeypatch):
             return head(hidden).argmax(dim=-1)
 
     monkeypatch.setattr(mtp, "current_platform", SimpleNamespace(device_type="cpu"))
-    monkeypatch.setattr(mtp, "DeepseekV32DecoderLayer", Decoder)
+    monkeypatch.setattr(mtp, "DeepseekV2DecoderLayer", Decoder)
     monkeypatch.setattr(mtp, "SharedHead", Head)
     monkeypatch.setattr(mtp, "RMSNorm", lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(mtp, "LogitsProcessor", Logits)
     monkeypatch.setattr(
-        mtp, "make_input_embedding", lambda n, h, **kw: torch.nn.Embedding(n, h)
-    )
-    monkeypatch.setattr(
-        mtp, "tensor_model_parallel_all_reduce", lambda partial: 2 * partial
+        mtp, "VocabParallelEmbedding", lambda n, h, **kw: torch.nn.Embedding(n, h)
     )
     hf = SimpleNamespace(
         num_hidden_layers=4,
@@ -167,7 +164,7 @@ def test_proposer_steps_and_topk_compaction(draft):
     for step, absolute in enumerate(("4", "5", "4")):
         layer = predictor.layers[absolute]
         inputs = torch.where(positions[:, None] == 0, 0, embeds)
-        expected = 2 * layer.eh_proj(torch.cat((inputs, previous), dim=-1)) + 1
+        expected = layer.eh_proj(torch.cat((inputs, previous), dim=-1)) + 1
         pre, recycled = draft(
             ids,
             positions,
@@ -191,15 +188,24 @@ def test_sequence_parallel_draft_gathers_and_trims_padding(draft, monkeypatch):
     from vllm_sail.models.deepseek_v32 import mtp
 
     layer = draft.model.layer_for_step(0)
-    layer.mtp_block.use_sequence_parallel = True
-    # TP2 rank zero owns two of three tokens. Rank one's second row is padding.
-    peer = torch.tensor([[11.0, 13.0], [99.0, 99.0]])
-    monkeypatch.setattr(mtp, "sp_shard", lambda rows: rows[:2])
-    monkeypatch.setattr(mtp, "sp_all_gather", lambda rows: torch.cat((rows, peer)))
+    layer.mtp_block.use_sequence_parallel_moe = True
     embeds = torch.arange(6, dtype=torch.float32).reshape(3, 2)
     previous = torch.ones_like(embeds)
-    local = layer.eh_proj(torch.cat((embeds, previous), dim=-1)[:2]) + 1
-    expected = torch.cat((local, peer[:1]))
+    projected = layer.eh_proj(torch.cat((embeds, previous), dim=-1))
+
+    def decoder_forward(positions, hidden, residual):
+        assert residual is None
+        torch.testing.assert_close(hidden, projected)
+        # The legacy decoder shards at the MoE boundary, after MLA.
+        return hidden[:2], torch.ones_like(hidden[:2])
+
+    def gather(rows, dim):
+        assert dim == 0
+        return torch.cat((rows, rows.new_tensor([[11.0, 13.0], [99.0, 99.0]])))
+
+    monkeypatch.setattr(layer.mtp_block, "forward", decoder_forward)
+    monkeypatch.setattr(mtp, "tensor_model_parallel_all_gather", gather)
+    expected = torch.cat((projected[:2] + 1, projected.new_tensor([[11.0, 13.0]])))
     pre, recycled = draft(None, torch.arange(1, 4), previous, inputs_embeds=embeds)
     torch.testing.assert_close(pre, expected)
     torch.testing.assert_close(recycled, expected * 3)
