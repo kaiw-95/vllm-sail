@@ -243,6 +243,9 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert set(jobs) == {"validate", "select", "build", "recipe", "report"}
     assert jobs["validate"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
     assert "default_branch" in jobs["validate"]["if"]
+    assert jobs["validate"]["outputs"] == {
+        "image_digest": "${{ steps.request.outputs.image_digest }}",
+    }
     assert jobs["select"]["needs"] == "validate"
     assert jobs["select"]["permissions"] == {"contents": "read"}
     assert jobs["select"]["outputs"] == {
@@ -256,7 +259,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     }
     assert jobs["build"]["needs"] == "select"
     assert jobs["build"]["with"]["pr_head_sha"] == "${{ inputs.head_sha }}"
-    assert jobs["recipe"]["needs"] == ["select", "build"]
+    assert jobs["recipe"]["needs"] == ["validate", "select", "build"]
     assert "!cancelled()" in jobs["recipe"]["if"]
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
@@ -269,6 +272,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         "build_run_id": "${{ github.run_id }}",
         "models": "${{ needs.select.outputs.recipe_models }}",
         "selected_matrix": "${{ needs.select.outputs.recipe_matrix }}",
+        "image_digest": "${{ needs.validate.outputs.image_digest }}",
     }
     assert jobs["report"]["needs"] == ["validate", "select", "build", "recipe"]
     assert "needs.validate.result == 'success'" in jobs["report"]["if"]
@@ -307,6 +311,34 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     )
 
 
+def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = workflow["jobs"]["sanity"]["steps"]
+    by_id = {step.get("id"): step for step in steps}
+    verify, image, probe, mounts, recipe = (
+        by_id[key]
+        for key in (
+            "verify-trusted",
+            "runtime-image",
+            "mount-probe",
+            "mounts",
+            "recipe",
+        )
+    )
+    source = next(step for step in steps if step["name"] == "Check out vLLM SAIL")
+    assert steps.index(verify) < steps.index(image) < steps.index(probe)
+    assert steps.index(probe) < steps.index(mounts) < steps.index(source)
+    assert probe["if"] == "inputs.selected_matrix != ''"
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
+    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert probe["with"]["image"] == recipe["with"]["image"]
+
+
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     recipe = yaml.safe_load(
         (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
@@ -316,9 +348,9 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         step for step in steps if step.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 2
-    assert checkouts[1]["with"]["ref"] == "${{ github.sha }}"
-    assert checkouts[1]["with"]["sparse-checkout"] == "scripts/ci"
-    assert checkouts[1]["with"]["persist-credentials"] is False
+    assert checkouts[0]["with"]["ref"] == "${{ github.sha }}"
+    assert checkouts[0]["with"]["sparse-checkout"] == "scripts/ci"
+    assert checkouts[0]["with"]["persist-credentials"] is False
 
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")

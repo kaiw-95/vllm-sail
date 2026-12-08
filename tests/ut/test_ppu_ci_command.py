@@ -2877,13 +2877,31 @@ def test_nightly_dispatcher_still_routes_formal_ci_as_before():
         ("write", "glm-5.3", "/ci run nightly glm-5.3"),
     ],
 )
+@pytest.mark.parametrize(
+    "base_ref,digest",
+    [
+        ("main", ""),
+        ("releases/v0.35.0-rc", ""),
+        (
+            "releases/v0.35.0",
+            "sha256:8742a758f1a41f91b7958b8dea05736ee2009afdc5f550465780994de83dfe4f",
+        ),
+    ],
+)
 def test_nightly_executor_binds_writer_comment_to_current_pr_head(
-    problem, case_id, comment_body
+    tmp_path, problem, case_id, comment_body, base_ref, digest
 ):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    current, gh, _ = make_controller({"inputs": {**INPUTS, "case_id": case_id}})
-    pr = {**PR, "head": {**PR["head"], "sha": OLD if problem == "head" else SHA}}
+    output = tmp_path / "output"
+    current, gh, _ = make_controller(
+        {"inputs": {**INPUTS, "case_id": case_id}}, {"GITHUB_OUTPUT": str(output)}
+    )
+    pr = {
+        **PR,
+        "base": {**PR["base"], "ref": base_ref},
+        "head": {**PR["head"], "sha": OLD if problem == "head" else SHA},
+    }
     comment = {
         "issue_url": f"https://api.github.com{ROOT}/issues/{8 if problem == 'issue' else 7}",
         "user": {**USER, "login": "another" if problem == "author" else "author"},
@@ -2895,9 +2913,11 @@ def test_nightly_executor_binds_writer_comment_to_current_pr_head(
     control = NightlyController(gh, current.event, current.env)
     if problem == "none":
         control.validate()
+        assert output.read_text() == f"image_digest={digest}\n"
     else:
         with pytest.raises(module().Rejected):
             control.validate()
+        assert not output.exists()
     assert all(method == "GET" for method, *_ in gh.calls)
 
 

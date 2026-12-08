@@ -23,6 +23,12 @@ from scripts.ci.ppu_ci_command import main as ci_main
 
 COMMAND = "/ci run nightly"
 WORKFLOW = "ppu-pr-nightly.yaml"
+# v0.35.0-20261203-bf376e5-packages, verified in release Nightly 47117686636.
+_RELEASE_IMAGE_DIGESTS = {
+    "releases/v0.35.0": (
+        "sha256:8742a758f1a41f91b7958b8dea05736ee2009afdc5f550465780994de83dfe4f"
+    ),
+}
 CASE = r"[a-z0-9][a-z0-9.-]{0,63}"
 MAX_CASES = 16
 MAX_CASE_SPEC_LEN = 150
@@ -304,6 +310,9 @@ class NightlyController(Controller):
             or matched_spec != case_spec
         ):
             raise Rejected("No matching PR Nightly request comment.")
+        digest = _RELEASE_IMAGE_DIGESTS.get(pr["base"]["ref"], "")
+        with open(self.env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"image_digest={digest}\n")
 
     def _summary_path(self, case, attempt=None):
         summary_dir = self.env.get("SUMMARY_DIR")
