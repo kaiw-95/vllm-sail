@@ -67,7 +67,7 @@ def _assert_cluster_runner_container(job):
 )
 def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     job = workflow(name)["jobs"][job_id]
-    if name == "notify-ci-authorized.yml":
+    if name in {"run-ci-command.yml", "notify-ci-authorized.yml"}:
         assert job["runs-on"] == "ubuntu-slim"
         assert "container" not in job
     else:
@@ -261,7 +261,6 @@ def test_migrated_control_plane_jobs_use_sail_cluster_and_container_deps():
         "_ppu-recipe-model-sanity.yaml": ("prepare",),
         "upstream-canary.yaml": ("route", "publish-and-triage"),
         "recipe-validate.yaml": ("validate",),
-        "run-ci-command.yml": ("command",),
     }
     jobs = {name: workflow(name)["jobs"] for name in migrated}
     for name, job_ids in migrated.items():
@@ -325,6 +324,13 @@ def test_controller_filters_comments_serializes_all_commands_and_reports_failure
     }
     fallback = next(step for step in job["steps"] if step.get("if") == "failure()")
     assert fallback["uses"].startswith("actions/github-script@")
+    assert fallback["env"] == {
+        "PR_NUMBER": "${{ github.event.issue.number }}",
+        "COMMENT_ID": "${{ github.event.comment.id }}",
+        "COMMENT_LOGIN": "${{ github.event.comment.user.login }}",
+    }
+    assert "context.payload" not in fallback["with"]["script"]
+    assert "context.issue" not in fallback["with"]["script"]
     assert "ppu-ci-command:" in fallback["with"]["script"]
     assert "context.runId" in fallback["with"]["script"]
 
