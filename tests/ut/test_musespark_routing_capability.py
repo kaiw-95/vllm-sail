@@ -12,6 +12,38 @@ from tests.support.modules import load_patch
 from tests.support.source import function
 
 
+def test_shared_router_rebinds_preloaded_capability_probes(modules):
+    platform = NS(ppu=True)
+    platform.is_ppu = lambda: platform.ppu
+    modules("vllm.platforms", current_platform=platform)
+    calls = []
+
+    def native_capability(*args):
+        calls.append(args)
+        return True
+
+    router = "vllm.model_executor.layers.fused_moe.router"
+    shared = modules(
+        f"{router}.muse_spark_routing", can_use_muse_spark_routing=native_capability
+    )
+    general = modules(
+        f"{router}.fused_topk_bias_router", can_use_muse_spark_routing=native_capability
+    )
+    model = modules(
+        "vllm.models.muse_spark.common.ops.fused_routing",
+        can_use_muse_spark_routing=native_capability,
+        fused_muse_spark_routing=lambda: None,
+    )
+    load_patch("vllm_sail/patch/enhancement/attention/musespark_routing.py")
+    for consumer in (general, model):
+        assert consumer.can_use_muse_spark_routing is shared.can_use_muse_spark_routing
+        assert consumer.can_use_muse_spark_routing("input") is False
+    assert calls == []
+    platform.ppu = False
+    assert general.can_use_muse_spark_routing("input") is True
+    assert calls == [("input",)]
+
+
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("ppu", [False, True])
 @pytest.mark.parametrize("experts", [128, 256])

@@ -15,6 +15,42 @@ from tests.support.source import ROOT, definition, function
 from tests.ut.test_ppu_kernel_capabilities import complete_warmup_contract
 
 
+@pytest.mark.parametrize("loaded", [False, True])
+def test_rocm_deepseek_warmup_requires_imported_hooks(modules, monkeypatch, loaded):
+    calls = []
+    provider = modules("vllm.model_executor.warmup.kernel_warmup")
+    worker = NS(
+        model_runner=NS(jit_warmup_registry=NS()),
+        vllm_config=NS(kernel_config=NS(enable_jit_warmup=False)),
+    )
+    platform = NS(is_ppu=lambda: False, has_device_capability=lambda cap: False)
+    complete_warmup_contract(modules, provider, worker, platform)
+    platform.is_rocm = lambda: True
+    platform.is_cuda = lambda: False
+    worker.vllm_config.model_config.hf_text_config = NS(model_type="deepseek_v41")
+    provider._rocm_aiter_gemm_warmup = lambda worker: None
+    modules(
+        "vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup",
+        rocm_segmented_attn_autotune_warmup=lambda worker: None,
+    )
+    amd = "vllm.models.deepseek_v41.amd"
+    if loaded:
+        modules(f"{amd}.akr_hooks")
+        modules(f"{amd}.akr_warmup", prefill_warmup=calls.append)
+    else:
+        monkeypatch.delitem(sys.modules, f"{amd}.akr_hooks", raising=False)
+
+    warmup = function(
+        "vllm_sail/model_executor/warmup/ppu_kernel_warmup.py",
+        "kernel_warmup",
+        provider.__dict__,
+    )
+    warmup(worker, process_local_only=True)
+    assert calls == []
+    warmup(worker)
+    assert calls == ([worker] if loaded else [])
+
+
 @pytest.mark.upstream_source
 def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_source_root):
     copied = definition(
