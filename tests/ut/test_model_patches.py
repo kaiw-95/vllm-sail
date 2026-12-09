@@ -1378,9 +1378,14 @@ def _marlin_boundary(modules, root, preloaded):
         for consumer in nvfp4_consumers:
             modules(consumer, init_nvfp4_linear_kernel=upstream_init_nvfp4)
     probes = []
+    fp8_layout = (
+        "fp8"
+        if (root / "vllm/model_executor/kernels/linear/fp8").is_dir()
+        else "scaled_mm"
+    )
     for bits, consumer in (
         (4, "vllm.model_executor.kernels.linear.nvfp4.marlin"),
-        (8, "vllm.model_executor.kernels.linear.scaled_mm.marlin"),
+        (8, f"vllm.model_executor.kernels.linear.{fp8_layout}.marlin"),
     ):
         name = f"is_fp{bits}_marlin_supported"
         provider = modules(
@@ -1871,8 +1876,8 @@ def test_marlin_gate_static_inventory_resolves_all_compute_and_consumer_targets(
     required = {target for target in _EXPECTED_TARGETS if "marlin" in target.lower()}
     selector = "vllm.model_executor.kernels.linear.init_nvfp4_linear_kernel"
     assert required | {selector} <= targets
-    assert len(hooks) == 14 and len(targets) == 14
-    assert len([hook for hook in hooks if hook.conditional_alias]) == 8
+    assert len(hooks) == 15 and len(targets) == 15
+    assert len([hook for hook in hooks if hook.conditional_alias]) == 9
     assert all(isinstance(hook.node, ast.FunctionDef) for hook in hooks)
     assert not any(target.endswith("._check_marlin_supported") for target in targets)
 
@@ -2802,7 +2807,9 @@ def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
     (vllm_pkg / "platforms.py").write_text(
         "current_platform = object()\n", encoding="utf-8"
     )
-    (vllm_pkg / "models" / "step5" / "common" / "ops" / "indexer_norm_rope.py").write_text(
+    (
+        vllm_pkg / "models" / "step5" / "common" / "ops" / "indexer_norm_rope.py"
+    ).write_text(
         "def _layer_norm_stats(*a, **kw): pass\ndef _rms_norm_variance(*a, **kw): pass\n",
         encoding="utf-8",
     )
@@ -2851,7 +2858,5 @@ def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
         check=True,
     )
     result = json.loads(proc.stdout)
-    expected_libdevice = (
-        "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
-    )
+    expected_libdevice = "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
     assert result == {"libdevice": expected_libdevice}

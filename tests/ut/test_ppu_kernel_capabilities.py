@@ -129,7 +129,16 @@ def test_optional_gate_consumer_inventory_matches_upstream(
                         assert alias.asname is None, "renamed alias needs rebinding"
                         discovered[alias.name].add(module)
             pending.extend(ast.iter_child_nodes(node))
-    assert discovered == {name: set(consumers) for name, consumers in inventory.items()}
+    expected = {name: set(consumers) for name, consumers in inventory.items()}
+    if patch_file == "import_gates.py":
+        kernels = source / "model_executor/kernels/linear"
+        layouts = {"scaled_mm", "fp8", "int8"}
+        for layout in layouts:
+            if not (kernels / layout / "humming.py").is_file():
+                expected["has_humming"].remove(
+                    f"vllm.model_executor.kernels.linear.{layout}.humming"
+                )
+    assert discovered == expected
 
 
 @pytest.mark.upstream_source
@@ -1282,9 +1291,10 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     load_patch("vllm_sail/patch/enhancement/deepep.py")
     assert consumer.maybe_make_prepare_finalize is provider.maybe_make_prepare_finalize
     moe = ns(
+        use_deepep_v2_kernels=False,
         moe_parallel_config=ns(
             use_all2all_kernels=False, use_passthrough_all2all=False, dp_size=1
-        )
+        ),
     )
     assert provider.maybe_make_prepare_finalize(moe, None) is None
     assert provider.maybe_make_prepare_finalize(

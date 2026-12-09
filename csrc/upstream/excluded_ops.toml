@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM 7f302bd2a97bb2d2ad904207a5729c855963070f; compiled tiers a.
+# Upstream vLLM d1a4c11024fe8b8e31ded5d406810cf6436745e8; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -283,7 +283,7 @@ reason = "SM100 tensor memory -- no PPU analogue; hand-written mma.sync / ldmatr
 [[op]]
 namespace = "_C"
 name = "fused_muse_spark_qknorm_rope_kv_insert"
-schema = "fused_muse_spark_qknorm_rope_kv_insert(Tensor! qkv, Tensor positions, int num_heads, int num_kv_heads, int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, Tensor? slot_mapping, Tensor!? kv_cache, int block_size, str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, Tensor!? q_fp8_out=None, Tensor? q_scale=None) -> ()"
+schema = "fused_muse_spark_qknorm_rope_kv_insert(Tensor! qkv, Tensor positions, int num_heads, int num_kv_heads, int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, Tensor? slot_mapping, Tensor!? kv_cache, int block_size, str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, Tensor!? q_fp8_out=None, Tensor? q_scale=None, Tensor? q_weight=None, Tensor? k_weight=None) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"

@@ -194,6 +194,16 @@ def test_complete_forward_body_preserves_only_ppu_profile_region(upstream_source
     assert isinstance(profile.body[0], ast.If)
     assert ast.unparse(profile.body[0].test) == "not current_platform.is_ppu()"
     profile.body[:1] = profile.body[0].body
+    for node in ast.walk(copied):
+        if isinstance(node, ast.If):
+            node.body = [
+                statement
+                for statement in node.body
+                if not (
+                    isinstance(statement, ast.ImportFrom)
+                    and [alias.name for alias in statement.names] == ["get_fp8_min_max"]
+                )
+            ]
     assert ast.dump(copied, include_attributes=False) == ast.dump(
         original, include_attributes=False
     )

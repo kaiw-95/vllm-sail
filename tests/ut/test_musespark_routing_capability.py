@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from tests.support.modules import load_patch
+from tests.support.source import function
 
 
 @pytest.mark.upstream_source
@@ -36,6 +37,13 @@ def test_registered_router_preserves_fallback_and_preloaded_aliases(
 
         def dim(self):
             return len(self.shape)
+
+        @property
+        def ndim(self):
+            return self.dim()
+
+        def storage_offset(self):
+            return 0
 
         def is_contiguous(self):
             return True
@@ -79,6 +87,7 @@ def test_registered_router_preserves_fallback_and_preloaded_aliases(
         Tensor=Tensor,
         float32="float32",
         int32="int32",
+        int64="int64",
         bool="bool",
         empty=no_allocation,
     )
@@ -97,6 +106,22 @@ def test_registered_router_preserves_fallback_and_preloaded_aliases(
         tl=NS(constexpr=object),
         triton=NS(jit=Kernel, next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     )
+    shared_name = "vllm.model_executor.layers.fused_moe.router.muse_spark_routing"
+    shared_path = upstream_source_root.joinpath(*shared_name.split(".")).with_suffix(
+        ".py"
+    )
+    shared = modules(
+        shared_name,
+        torch=sys.modules["torch"],
+        current_platform=sys.modules["vllm.platforms"].current_platform,
+        _NUM_EXPERTS=256,
+        _TOPK=8,
+    )
+    can_use = function(shared_path, "can_use_muse_spark_routing", shared.__dict__)
+    shared_consumer = modules(
+        "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
+        can_use_muse_spark_routing=can_use,
+    )
     name = "vllm.models.muse_spark.common.ops.fused_routing"
     modules(name)
     path = upstream_source_root / "vllm/models/muse_spark/common/ops/fused_routing.py"
@@ -114,6 +139,12 @@ def test_registered_router_preserves_fallback_and_preloaded_aliases(
         )
     ]
     load_patch("vllm_sail/patch/enhancement/attention/musespark_routing.py")
+    assert (
+        shared_consumer.can_use_muse_spark_routing is shared.can_use_muse_spark_routing
+    )
+    assert shared_consumer.can_use_muse_spark_routing(
+        Tensor((2, 256)), Tensor((256,)), 8, True, "int32"
+    ) is (not ppu)
     assert all(
         c.fused_muse_spark_routing is provider.fused_muse_spark_routing
         for c in consumers
@@ -138,7 +169,12 @@ def test_registered_router_preserves_fallback_and_preloaded_aliases(
     )
     assert outputs[0].root is weights and outputs[1].root is ids
     assert len(calls) == 1
-    if not ppu and experts == 256 and normalization == "sigmoid":
+    if (
+        not ppu
+        and experts == 256
+        and normalization == "sigmoid"
+        and bias_dtype == "float32"
+    ):
         assert calls[0][0] == "native"
         assert calls[0][1][-1] is mask
     else:
@@ -179,6 +215,7 @@ def test_unimportable_provider_skips_with_a_warning(modules, monkeypatch):
 
     warnings = []
     modules("vllm.models")
+    modules("vllm.model_executor.layers.fused_moe.router")
     modules(
         "vllm.logger",
         init_logger=lambda name: NS(

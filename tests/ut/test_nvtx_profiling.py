@@ -917,9 +917,10 @@ def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
         apply_staged_writes=lambda: calls.append("writes")
     )
     owner.kv_connector = SimpleNamespace(
+        handle_preemptions=lambda actual: calls.append(("preemptions", actual)),
         no_forward=lambda actual: result
         if actual is scheduled
-        else pytest.fail("schedule lost")
+        else pytest.fail("schedule lost"),
     )
     owner._merge_ec_connector_no_forward = (
         lambda actual, value: value
@@ -932,7 +933,7 @@ def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
         assert raised.value is error
     else:
         assert owner.execute_model(scheduled) is result
-    expected = [("begin", scheduled), "pp", "update"]
+    expected = [("preemptions", scheduled), ("begin", scheduled), "pp", "update"]
     if not fail:
         expected += [
             ("free", scheduled),
