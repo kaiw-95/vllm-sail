@@ -86,8 +86,8 @@ pushes to shared branches; use follow-up commits for review changes.
 
 ## PPU CI commands
 
-Repository writers and users in `CI_TRUSTED_USERS` can request PPU CI, retry it,
-or request PR Nightly after an open PR meets both review requirements.
+Only users with repository write access (write, maintain, or admin) can request
+PPU CI, retry it, or request PR Nightly after an open PR meets both review requirements.
 
 - GitHub must report `APPROVED` under the **base branch's** review rules.
   On `main` this currently requires three approvals, including applicable
@@ -107,11 +107,11 @@ Post one of these exact commands as a new PR comment:
 | `/ci run` | Test the current PR head using the CI lanes selected from the PR diff. |
 | `/ci run --allow-stale` | Run even when the PR is behind its base branch; no automatic merge is performed. |
 | `/ci retry` | Retry failed jobs in the latest run for the current head, falling back to a full rerun if GitHub rejects the partial rerun. |
-| `/ci cancel` | Writers and trusted users can cancel active PPU CI runs, including older heads, even while review is pending. The author of a non-draft PR can also cancel with a `ready` or `ready-run-all-tests` label, or with an approved review decision and a trusted approval. |
+| `/ci cancel` | Repository writers can cancel active PPU CI runs, including older heads, even while review is pending. The author of a non-draft PR can also cancel with a `ready` or `ready-run-all-tests` label, or with an approved review decision and a repository writer's approval. |
 
 Push a new commit and post `/ci run` again to test it. Once a head has completed
-CI, only repository writers can request another full run; others should use
-`/ci retry` for failures. Successful builds are reused by partial retries while
+CI, repository writers can request another full run or use `/ci retry` for failed
+jobs. Successful builds are reused by partial retries while
 their wheel artifacts remain available (14-day retention). If they have expired,
 request a new build from a repository writer or push a new commit. Repository
 writers may also use GitHub's native Re-run controls. GitHub's **Re-run failed
@@ -213,7 +213,7 @@ after verifying the commands on the default branch.
 
 ### On-demand PR Nightly accuracy
 
-After PR approval, repository writers and users in `CI_TRUSTED_USERS` can
+After PR approval, repository writers can
 request real-weight Nightly accuracy coverage with the following commands.
 
 - Single case: `/ci run nightly <case>`

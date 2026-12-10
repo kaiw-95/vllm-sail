@@ -30,5 +30,4 @@ jobs:
       - name: Explain PPU CI commands
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
         run: python3 -m scripts.ci.ppu_ci_command notify

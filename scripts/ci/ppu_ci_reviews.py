@@ -55,7 +55,7 @@ def approved_head(github, repository, pull_request, *, require_head_review=True)
         after = page["endCursor"]
 
 
-def has_trusted_approval(reviews, trusted, can_write):
+def has_writer_approval(reviews, can_write):
     latest = {}
     for review in sorted(reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])):
         if review.get("user") and review["state"] in {
@@ -65,6 +65,5 @@ def has_trusted_approval(reviews, trusted, can_write):
         }:
             latest[review["user"]["login"].lower()] = review["state"]
     return any(
-        state == "APPROVED" and (login in trusted or can_write(login))
-        for login, state in latest.items()
+        state == "APPROVED" and can_write(login) for login, state in latest.items()
     )

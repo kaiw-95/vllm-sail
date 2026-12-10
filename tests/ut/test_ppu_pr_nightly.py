@@ -246,7 +246,6 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "default_branch" in jobs["validate"]["if"]
     validate_step = next(step for step in jobs["validate"]["steps"] if "run" in step)
     assert validate_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
-    assert validate_step["env"]["CI_TRUSTED_USERS"] == "${{ vars.CI_TRUSTED_USERS }}"
     assert (
         validate_step["env"]["DEFAULT_BRANCH"]
         == "${{ github.event.repository.default_branch }}"

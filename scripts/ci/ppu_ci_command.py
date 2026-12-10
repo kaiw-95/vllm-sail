@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from functools import cached_property
 
-from scripts.ci.ppu_ci_reviews import approved_head, has_trusted_approval
+from scripts.ci.ppu_ci_reviews import approved_head, has_writer_approval
 
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
@@ -139,8 +139,6 @@ class Controller:
         server = self.env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
         self.root, self.url = f"/repos/{self.repo}", f"{server}/{self.repo}"
         self._trees, self._path_cache = {}, {}
-        raw_trusted = self.env.get("CI_TRUSTED_USERS", "").lower()
-        self.trusted = set(re.split(r"[,\s]+", raw_trusted))
 
     def api(self, method, path, data=None, params=None):
         return self.gh.request(method, self.root + path, data, params)
@@ -172,20 +170,17 @@ class Controller:
         if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != self.repo:
             raise Rejected("PR must be open and target this repository.")
         writer = self.can_write(login)
-        permitted = writer or login.lower() in self.trusted
         if cancel:
-            if permitted:
+            if writer:
                 return writer
             if login.lower() != pr["user"]["login"].lower() or pr.get("draft"):
                 raise Rejected(
-                    "Only writers, trusted users or an authorized non-draft PR author can cancel CI."
+                    "Only writers or an authorized non-draft PR author can cancel CI."
                 )
             if any(label["name"] in READY for label in pr.get("labels", [])):
                 return False
-        elif not permitted:
-            raise Rejected(
-                "CI requires repository write permission or membership in CI_TRUSTED_USERS."
-            )
+        elif not writer:
+            raise Rejected("Starting CI requires repository write permission.")
         approved = approved_head(self.gh, self.repo, pr, require_head_review=not cancel)
         if not cancel:
             if not approved:
@@ -194,10 +189,10 @@ class Controller:
                 )
             return writer
         reviews = self.pages(f"/pulls/{pr['number']}/reviews")
-        if approved and has_trusted_approval(reviews, self.trusted, self.can_write):
+        if approved and has_writer_approval(reviews, self.can_write):
             return False
         raise Rejected(
-            "PR author needs ready/ready-run-all-tests or approval from a trusted reviewer."
+            "PR author needs ready/ready-run-all-tests or approval from a repository writer."
         )
 
     @cached_property
@@ -427,19 +422,13 @@ class Controller:
         active = next((r for r in runs if r["status"] != "completed"), None)
         if active:
             return f"PPU CI already running: {active['html_url']}"
-        completed = next((r for r in runs if r["status"] == "completed"), None)
         base = urllib.parse.quote(pr["base"]["ref"], safe="")
         behind = self.api("GET", f"/compare/{base}...{sha}")["behind_by"]
         if behind and not allow_stale:
             raise Rejected(
                 f"PR is {behind} commits behind base. Rebase or use `/ci run --allow-stale`."
             )
-        writer = self.reauthorize(pr, login)
-        if completed and not writer:
-            raise Rejected(
-                f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
-                "jobs or push a new commit; write permission is required to dispatch again."
-            )
+        self.reauthorize(pr, login)
         keys = ("pr_number", "head_sha", "requester", "comment_id")
         inp = dict(zip(keys, map(str, (pr["number"], sha, login, cid)), strict=True))
         self.launch(
@@ -515,7 +504,7 @@ class Controller:
         fresh = self.api("GET", f"/pulls/{pr['number']}")
         if fresh["head"]["sha"] != pr["head"]["sha"]:
             raise Rejected("PR head changed; post the command again.")
-        return self.authorize(fresh, login)
+        self.authorize(fresh, login)
 
     def retry(self, pr, login):
         runs = self.find_runs(pr, pr["head"]["sha"])
@@ -558,11 +547,11 @@ class Controller:
         ):
             return
         login, tag = pr["user"]["login"], "<!-- ppu-ci-authorized -->"
-        if login.lower() in self.trusted or self.can_write(login):
+        if self.can_write(login):
             return
         if self.find_comment(pr["number"], tag):
             return
-        body = f"{tag}\n@{login}: After PR approval, ask a repository writer or a user in CI_TRUSTED_USERS to run CI. {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
+        body = f"{tag}\n@{login}: After PR approval, ask a repository writer to run CI. {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
         self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})
 
     def inputs(self, **extra_patterns):
