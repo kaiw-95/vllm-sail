@@ -227,10 +227,7 @@ class NightlyController(Controller):
         case_spec = ",".join(requested_cases)
         requested_set = frozenset(requested_cases)
         sha, number = pr["head"]["sha"], pr["number"]
-        result = self.api("GET", f"/pulls/{number}")
-        if result["head"]["sha"] != sha or result["state"] != "open":
-            raise Rejected("PR changed; request Nightly again for the current head.")
-        self.authorize(result, login)
+        self.authorize(pr, login)
         # GitHub caps filtered run listings at 1,000 results. Filter the
         # workflow's unfiltered pages locally so older active runs are visible.
         for run in self.pages(f"/actions/workflows/{WORKFLOW}/runs", "workflow_runs"):
@@ -247,6 +244,7 @@ class NightlyController(Controller):
                 and (run.get("repository") or {}).get("full_name") == self.repo
             ):
                 return f"PR Nightly already requested: {run['html_url']}."
+        self.reauthorize(pr, login)
         inputs = {
             "pr_number": str(number),
             "head_sha": sha,

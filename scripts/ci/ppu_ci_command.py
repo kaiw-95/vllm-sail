@@ -178,7 +178,7 @@ class Controller:
                 return writer
             if login.lower() != pr["user"]["login"].lower() or pr.get("draft"):
                 raise Rejected(
-                    "Only writers, trusted users or an authorized PR author can cancel CI."
+                    "Only writers, trusted users or an authorized non-draft PR author can cancel CI."
                 )
             if any(label["name"] in READY for label in pr.get("labels", [])):
                 return False
@@ -186,12 +186,15 @@ class Controller:
             raise Rejected(
                 "CI requires repository write permission or membership in CI_TRUSTED_USERS."
             )
-        if not approved_head(self.gh, self.repo, pr["number"], pr["head"]["sha"]):
-            raise Rejected("Post the CI command after the current PR head is approved.")
+        approved = approved_head(self.gh, self.repo, pr, require_head_review=not cancel)
         if not cancel:
+            if not approved:
+                raise Rejected(
+                    "Post the CI command after the current PR head is approved."
+                )
             return writer
         reviews = self.pages(f"/pulls/{pr['number']}/reviews")
-        if has_trusted_approval(reviews, self.trusted, self.can_write):
+        if approved and has_trusted_approval(reviews, self.trusted, self.can_write):
             return False
         raise Rejected(
             "PR author needs ready/ready-run-all-tests or approval from a trusted reviewer."
@@ -431,10 +434,7 @@ class Controller:
             raise Rejected(
                 f"PR is {behind} commits behind base. Rebase or use `/ci run --allow-stale`."
             )
-        fresh = self.api("GET", f"/pulls/{pr['number']}")
-        if fresh["head"]["sha"] != sha:
-            raise Rejected("PR head changed; use /ci run again.")
-        writer = self.authorize(fresh, login)
+        writer = self.reauthorize(pr, login)
         if completed and not writer:
             raise Rejected(
                 f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
@@ -511,6 +511,12 @@ class Controller:
             else "No active PPU CI runs (none to cancel)."
         )
 
+    def reauthorize(self, pr, login):
+        fresh = self.api("GET", f"/pulls/{pr['number']}")
+        if fresh["head"]["sha"] != pr["head"]["sha"]:
+            raise Rejected("PR head changed; post the command again.")
+        return self.authorize(fresh, login)
+
     def retry(self, pr, login):
         runs = self.find_runs(pr, pr["head"]["sha"])
         if not runs:
@@ -533,7 +539,7 @@ class Controller:
         ):
             raise Rejected("Wheel artifact missing or expired; use /ci run.")
         # A partial rerun can reuse the successful validate job.
-        self.authorize(pr, login)
+        self.reauthorize(pr, login)
         self.launch(
             pr["head"]["sha"],
             f"Retry requested by @{login}",

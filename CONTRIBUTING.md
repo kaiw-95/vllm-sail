@@ -86,10 +86,20 @@ pushes to shared branches; use follow-up commits for review changes.
 
 ## PPU CI commands
 
-Once GitHub reports an approved review decision for the current head of an
-open PR, repository writers and users in `CI_TRUSTED_USERS` can request PPU CI,
-retry it, or request PR Nightly. After an early request is declined, post a new
-comment once the PR is approved.
+Repository writers and users in `CI_TRUSTED_USERS` can request PPU CI, retry it,
+or request PR Nightly after an open PR meets both review requirements.
+
+- GitHub must report `APPROVED` under the **base branch's** review rules.
+  On `main` this currently requires three approvals, including applicable
+  Code Owner approval, and approval of the most recent reviewable push.
+  A base branch without a required-review rule can return a null decision,
+  which blocks these commands even for maintainers.
+- At least one repository writer's latest effective review must approve the
+  exact PR head SHA. If the base branch carries older approvals forward, they
+  can still count toward its total. After a new push, a writer must approve the
+  new commit before anyone can start CI for it.
+
+After an early request is declined, post a new comment once both requirements are met.
 Post one of these exact commands as a new PR comment:
 
 | Command | Behavior |

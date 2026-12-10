@@ -102,8 +102,20 @@ class FakeGitHub:
         return [c for c in self.calls if c[0] != "GET" and c[1].endswith(ending)]
 
 
-def review_result(decision="APPROVED", head=SHA):
-    pr = {"state": "OPEN", "headRefOid": head, "reviewDecision": decision}
+def review_result(
+    decision="APPROVED", head=SHA, *, state="OPEN", approvals=(SHA,), cursor=None
+):
+    pr = {
+        "state": state,
+        "headRefOid": head,
+        "reviewDecision": decision,
+        "latestOpinionatedReviews": {
+            "nodes": [
+                {"state": "APPROVED", "commit": {"oid": oid}} for oid in approvals
+            ],
+            "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+        },
+    }
     return {"data": {"repository": {"pullRequest": pr}}}
 
 
@@ -263,10 +275,35 @@ def test_cancel_uses_aggregate_and_latest_trusted_review(aggregate, reviews, all
     if allowed:
         assert control.authorize(pr, "author", cancel=True) is False
     else:
-        with pytest.raises(module().Rejected):
+        with pytest.raises(
+            module().Rejected, match="ready/ready-run-all-tests or approval"
+        ):
             control.authorize(pr, "author", cancel=True)
     call = gh.writes("/graphql")[0]
-    assert call[2]["variables"] == {"owner": "t-head", "name": "vllm-sail", "number": 7}
+    assert call[2]["variables"] == {
+        "owner": "t-head",
+        "name": "vllm-sail",
+        "number": 7,
+        "after": None,
+        "requireHeadReview": False,
+    }
+
+
+def test_draft_author_cannot_cancel_with_ready_label():
+    control, gh, _ = make_controller()
+    permission(gh)
+    with pytest.raises(module().Rejected, match="non-draft"):
+        control.authorize({**PR, "draft": True}, "author", cancel=True)
+
+
+@pytest.mark.parametrize("decision", ["REVIEW_REQUIRED", "CHANGES_REQUESTED", None])
+@pytest.mark.parametrize("login, access", [("writer", "write"), ("TRUSTED", "read")])
+def test_permitted_requester_can_cancel_while_review_pending(decision, login, access):
+    control, gh, _ = command_setup("/ci cancel", login, access)
+    gh.add("POST", "/graphql", review_result(decision))
+    control.command()
+    assert reactions(gh) == ["eyes", "rocket"]
+    assert not gh.writes("/graphql")
 
 
 def test_permission_404_means_none_other_errors_propagate():
@@ -1184,6 +1221,10 @@ def test_notify_filters_event_author_and_labels(change, notify):
         for command in module().COMMANDS:
             assert command in text
         assert "<!-- ppu-ci-authorized -->" in text
+        assert (
+            "After PR approval, ask a repository writer or a user in CI_TRUSTED_USERS"
+            in text
+        )
         assert "new commits" in text.lower()
         assert "CI selects the required test lanes from the PR diff" in text
         assert "automatic" not in text and "behind" in text
@@ -2950,6 +2991,88 @@ def test_retry_rechecks_approval_before_reusing_successful_validate():
     control.command()
     assert "approved" in reply(gh)
     assert not gh.writes("/rerun-failed-jobs") and not states(gh)
+
+
+@pytest.mark.parametrize(
+    "state, commit",
+    [
+        ("APPROVED", {"oid": OLD}),
+        ("DISMISSED", {"oid": SHA}),
+        ("CHANGES_REQUESTED", {"oid": SHA}),
+        ("APPROVED", None),
+    ],
+)
+def test_aggregate_approval_alone_cannot_start_nightly(state, commit):
+    control, gh, path = nightly_setup("/ci run nightly all")
+    result = review_result()
+    result["data"]["repository"]["pullRequest"]["latestOpinionatedReviews"]["nodes"] = [
+        {"state": state, "commit": commit}
+    ]
+    gh.add("POST", "/graphql", result)
+    control.command()
+    assert "current PR head is approved" in reply(gh)
+    assert not gh.writes(path)
+
+
+@pytest.mark.parametrize(
+    "state, head, allowed",
+    [
+        ("OPEN", SHA, True),
+        ("OPEN", OLD, False),
+        ("CLOSED", SHA, False),
+        ("MERGED", SHA, False),
+    ],
+)
+def test_approval_pagination_rechecks_head_and_pr_state(state, head, allowed):
+    control, gh, _ = make_controller()
+    permission(gh, value="write")
+    gh.add(
+        "POST",
+        "/graphql",
+        review_result(approvals=(OLD,), cursor="next"),
+        review_result(head=head, state=state),
+    )
+    if allowed:
+        assert control.authorize(PR, "author")
+    else:
+        with pytest.raises(module().Rejected, match="approved"):
+            control.authorize(PR, "author")
+    calls = gh.writes("/graphql")
+    assert [c[2]["variables"]["after"] for c in calls] == [None, "next"]
+    assert "writersOnly: true" in calls[0][2]["query"]
+
+
+@pytest.mark.parametrize("command", ["/ci retry", "/ci run nightly all"])
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"head": {"sha": OLD}}, "PR head changed"),
+        ({"state": "closed"}, "PR must be open"),
+    ],
+)
+def test_pr_changes_before_retry_or_nightly_dispatch(command, change, message):
+    if command == "/ci retry":
+        control, gh, _ = command_setup(command, existing=[run()])
+        gh.page("/actions/runs/100/jobs", [], "jobs", filter="latest")
+        path = "/rerun-failed-jobs"
+    else:
+        control, gh, path = nightly_setup(command)
+    gh.add("GET", ROOT + "/pulls/7", PR, {**PR, **change})
+    control.command()
+    assert message in reply(gh)
+    assert not gh.writes(path)
+    assert gh.calls.index(next(c for c in gh.calls if "/runs" in c[1])) < max(
+        i for i, c in enumerate(gh.calls) if c[1] == ROOT + "/pulls/7"
+    )
+
+
+def test_closed_nightly_request_is_rejected_before_run_lookup():
+    control, gh, path = nightly_setup("/ci run nightly all")
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "state": "closed"})
+    control.command()
+    assert "PR must be open and target this repository" in reply(gh)
+    assert sum(c[1] == ROOT + "/pulls/7" for c in gh.calls) == 1
+    assert not gh.writes(path)
 
 
 @pytest.mark.parametrize(
