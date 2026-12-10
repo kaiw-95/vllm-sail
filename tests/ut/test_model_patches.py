@@ -73,6 +73,7 @@ EXPECTED_MODULES = {
     "qwen3_moe",
     "qwen3_next",
     "qwen4_exp_mega_moe",
+    "qwen4_exp_cutedsl",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
@@ -1614,6 +1615,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
                 "BATCHED_MARLIN",
                 "EMULATION",
                 "FALLBACK",
+                "HUMMING",
                 "NONE",
                 "XPU",
             )
@@ -1647,6 +1649,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
         "kMxfp4Static": object(),
         "TRTLLM_BACKENDS": (),
         "_resolve_activation_key": lambda key: key,
+        "_user_moe_activation_override_is_set": lambda: False,
         "_backend_activation_key": lambda b: None,
         "_get_requested_backends": lambda *a: [backend.MARLIN],
         "map_mxfp4_backend": lambda *a: [backend.MARLIN],
@@ -2679,11 +2682,20 @@ def test_glm_mtp_real_mro_applies_rename_only_mapping_before_predictor(
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     upstream_source_root,
+    modules,
     is_mtp,
     sequence_parallel,
 ):
     """Full real decoder constructor/forward; attention, MLP, and norm are explicit numerical boundaries."""
     torch = pytest.importorskip("torch")
+    modules(
+        "vllm.model_executor.layers.quantization.fp8",
+        Fp8Config=type("Fp8Config", (), {}),
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.quark.quark",
+        QuarkConfig=type("QuarkConfig", (), {}),
+    )
     attention_calls, mlp_calls, kda_calls = [], [], []
 
     class Attention(torch.nn.Module):

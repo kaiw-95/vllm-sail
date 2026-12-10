@@ -907,7 +907,9 @@ def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
     owner.draft_tokens_handler = SimpleNamespace(
         begin_step=lambda actual: calls.append(("begin", actual))
     )
-    owner.update_pp_decode_requests = lambda: calls.append("pp")
+    owner.update_pp_decode_requests = lambda has_forward: calls.append(
+        ("pp", has_forward)
+    )
     owner.finish_requests = update
     owner.free_states = lambda actual: calls.append(("free", actual))
     owner.add_requests = lambda actual: calls.append(("add", actual))
@@ -917,6 +919,7 @@ def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
         apply_staged_writes=lambda: calls.append("writes")
     )
     owner.kv_connector = SimpleNamespace(
+        add_kv_checksums=lambda output: output,
         handle_preemptions=lambda actual: calls.append(("preemptions", actual)),
         no_forward=lambda actual: result
         if actual is scheduled
@@ -933,7 +936,12 @@ def test_real_no_forward_runner_keeps_state_updates_and_exception_identity(
         assert raised.value is error
     else:
         assert owner.execute_model(scheduled) is result
-    expected = [("preemptions", scheduled), ("begin", scheduled), "pp", "update"]
+    expected = [
+        ("preemptions", scheduled),
+        ("begin", scheduled),
+        ("pp", False),
+        "update",
+    ]
     if not fail:
         expected += [
             ("free", scheduled),

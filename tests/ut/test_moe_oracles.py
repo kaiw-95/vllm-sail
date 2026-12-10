@@ -78,6 +78,8 @@ def moe_source_boundary(modules, upstream_source_root):
             activation="silu",
             has_hash_routing=False,
             require_decomposed_backend=False,
+            require_partial_expert_execution=False,
+            require_routing_replay_capture=False,
             routing_method="topk",
             router_logits_dtype=None,
             hidden_dim=128,
