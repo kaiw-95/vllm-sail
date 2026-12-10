@@ -217,12 +217,6 @@ class NightlyController(Controller):
     def command(self):
         super().command(parse=nightly_command)
 
-    def authorize_nightly(self, pr, login):
-        if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != self.repo:
-            raise Rejected("PR must be open and target this repository.")
-        if not self.can_write(login):
-            raise Rejected("Repository write permission is required for PR Nightly.")
-
     def execute(self, action, pr, login, cid):
         if action != COMMAND and not action.startswith(COMMAND + " "):
             return super().execute(action, pr, login, cid)
@@ -232,11 +226,11 @@ class NightlyController(Controller):
         requested_cases = parse_case_spec(action.removeprefix(COMMAND + " "))
         case_spec = ",".join(requested_cases)
         requested_set = frozenset(requested_cases)
-        self.authorize_nightly(pr, login)
         sha, number = pr["head"]["sha"], pr["number"]
         result = self.api("GET", f"/pulls/{number}")
         if result["head"]["sha"] != sha or result["state"] != "open":
             raise Rejected("PR changed; request Nightly again for the current head.")
+        self.authorize(result, login)
         # GitHub caps filtered run listings at 1,000 results. Filter the
         # workflow's unfiltered pages locally so older active runs are visible.
         for run in self.pages(f"/actions/workflows/{WORKFLOW}/runs", "workflow_runs"):
@@ -283,9 +277,9 @@ class NightlyController(Controller):
         inputs = self.inputs()
         pr = self.api("GET", f"/pulls/{inputs['pr_number']}")
         login, case_spec = inputs["requester"], inputs["case_id"]
-        self.authorize_nightly(pr, login)
         if pr["head"]["sha"] != inputs["head_sha"]:
             raise Rejected("PR head changed; request Nightly again.")
+        self.authorize(pr, login)
         comment = self.api("GET", f"/issues/comments/{inputs['comment_id']}")
         author = comment.get("user") or {}
         api_url = self.env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")

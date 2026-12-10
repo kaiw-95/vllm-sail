@@ -12,8 +12,7 @@ run-name: >-
 # The pull_request definition is PR-controlled. Repository and organization
 # fork-run approval plus runner admission policies are the actual trust boundary;
 # the ci-preview label is an operational resource gate, not an independent
-# sandbox. ready and ready-run-all-tests continue to authorize only the trusted
-# default-branch /ci executor.
+# sandbox.
 
 on:
   workflow_call:

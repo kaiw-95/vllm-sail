@@ -51,6 +51,7 @@ jobs:
       - name: Verify head, requester and original PR comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
           INPUTS_JSON: ${{ toJSON(inputs) }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_pr_nightly validate
