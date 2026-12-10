@@ -14,8 +14,6 @@ import urllib.parse
 import urllib.request
 from functools import cached_property
 
-from scripts.ci.ppu_ci_reviews import approved_head, has_writer_approval
-
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
 READY = {"ready", "ready-run-all-tests"}
@@ -24,7 +22,7 @@ WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
-    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_reviews.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
+    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 SKIP_PPU_PREFIXES = tuple(
@@ -139,6 +137,8 @@ class Controller:
         server = self.env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
         self.root, self.url = f"/repos/{self.repo}", f"{server}/{self.repo}"
         self._trees, self._path_cache = {}, {}
+        raw_trusted = self.env.get("CI_TRUSTED_USERS", "").lower()
+        self.trusted = set(re.split(r"[,\s]+", raw_trusted))
 
     def api(self, method, path, data=None, params=None):
         return self.gh.request(method, self.root + path, data, params)
@@ -166,33 +166,41 @@ class Controller:
                 raise
             return False
 
-    def authorize(self, pr, login, *, cancel=False):
+    def authorize(self, pr, login):
         if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != self.repo:
             raise Rejected("PR must be open and target this repository.")
         writer = self.can_write(login)
-        if cancel:
-            if writer:
-                return writer
-            if login.lower() != pr["user"]["login"].lower() or pr.get("draft"):
-                raise Rejected(
-                    "Only writers or an authorized non-draft PR author can cancel CI."
-                )
-            if any(label["name"] in READY for label in pr.get("labels", [])):
-                return False
-        elif not writer:
-            raise Rejected("Starting CI requires repository write permission.")
-        approved = approved_head(self.gh, self.repo, pr, require_head_review=not cancel)
-        if not cancel:
-            if not approved:
-                raise Rejected(
-                    "Post the CI command after the current PR head is approved."
-                )
+        if writer or login.lower() in self.trusted:
             return writer
-        reviews = self.pages(f"/pulls/{pr['number']}/reviews")
-        if approved and has_writer_approval(reviews, self.can_write):
+        if login.lower() != pr["user"]["login"].lower() or pr.get("draft"):
+            raise Rejected(
+                "Only maintainers, trusted users, or an authorized non-draft PR author may run CI."
+            )
+        if READY.intersection(label["name"] for label in pr.get("labels", [])):
             return False
+        owner, name = self.repo.split("/")
+        result = self.gh.graphql(
+            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewDecision}}}",
+            {"owner": owner, "name": name, "number": pr["number"]},
+        )
+        decision = ((result.get("repository") or {}).get("pullRequest") or {}).get(
+            "reviewDecision"
+        )
+        if decision == "APPROVED":
+            latest, states = {}, {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+            reviews = self.pages(f"/pulls/{pr['number']}/reviews")
+            for review in sorted(
+                reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])
+            ):
+                if review.get("user") and review["state"] in states:
+                    latest[review["user"]["login"].lower()] = review["state"]
+            for reviewer, state in latest.items():
+                if state == "APPROVED" and (
+                    reviewer in self.trusted or self.can_write(reviewer)
+                ):
+                    return False
         raise Rejected(
-            "PR author needs ready/ready-run-all-tests or approval from a repository writer."
+            "PR author needs ready/ready-run-all-tests or approval from a trusted reviewer."
         )
 
     @cached_property
@@ -409,7 +417,7 @@ class Controller:
             raise
 
     def execute(self, action, pr, login, cid):
-        self.authorize(pr, login, cancel=action == "/ci cancel")
+        self.authorize(pr, login)
         if action == "/ci cancel":
             return self.cancel(pr, login)
         if action == "/ci retry":
@@ -422,13 +430,22 @@ class Controller:
         active = next((r for r in runs if r["status"] != "completed"), None)
         if active:
             return f"PPU CI already running: {active['html_url']}"
+        completed = next((r for r in runs if r["status"] == "completed"), None)
         base = urllib.parse.quote(pr["base"]["ref"], safe="")
         behind = self.api("GET", f"/compare/{base}...{sha}")["behind_by"]
         if behind and not allow_stale:
             raise Rejected(
                 f"PR is {behind} commits behind base. Rebase or use `/ci run --allow-stale`."
             )
-        self.reauthorize(pr, login)
+        fresh = self.api("GET", f"/pulls/{pr['number']}")
+        if fresh["head"]["sha"] != sha:
+            raise Rejected("PR head changed; use /ci run again.")
+        writer = self.authorize(fresh, login)
+        if completed and not writer:
+            raise Rejected(
+                f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
+                "jobs or push a new commit; write permission is required to dispatch again."
+            )
         keys = ("pr_number", "head_sha", "requester", "comment_id")
         inp = dict(zip(keys, map(str, (pr["number"], sha, login, cid)), strict=True))
         self.launch(
@@ -500,12 +517,6 @@ class Controller:
             else "No active PPU CI runs (none to cancel)."
         )
 
-    def reauthorize(self, pr, login):
-        fresh = self.api("GET", f"/pulls/{pr['number']}")
-        if fresh["head"]["sha"] != pr["head"]["sha"]:
-            raise Rejected("PR head changed; post the command again.")
-        self.authorize(fresh, login)
-
     def retry(self, pr, login):
         runs = self.find_runs(pr, pr["head"]["sha"])
         if not runs:
@@ -527,8 +538,7 @@ class Controller:
             for a in self.pages(path + "/artifacts", "artifacts")
         ):
             raise Rejected("Wheel artifact missing or expired; use /ci run.")
-        # A partial rerun can reuse the successful validate job.
-        self.reauthorize(pr, login)
+        # Native retry can reuse successful validate; report depends on failed ppu.
         self.launch(
             pr["head"]["sha"],
             f"Retry requested by @{login}",
@@ -547,11 +557,11 @@ class Controller:
         ):
             return
         login, tag = pr["user"]["login"], "<!-- ppu-ci-authorized -->"
-        if self.can_write(login):
+        if login.lower() in self.trusted or self.can_write(login):
             return
         if self.find_comment(pr["number"], tag):
             return
-        body = f"{tag}\n@{login}: After PR approval, ask a repository writer to run CI. {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
+        body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
         self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})
 
     def inputs(self, **extra_patterns):

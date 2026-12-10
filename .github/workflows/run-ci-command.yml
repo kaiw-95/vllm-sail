@@ -38,6 +38,7 @@ jobs:
       - name: Handle PPU CI command
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
         run: python3 -m scripts.ci.ppu_pr_nightly command
       - name: Report unexpected controller failure
         if: failure()

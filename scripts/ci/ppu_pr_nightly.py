@@ -217,6 +217,17 @@ class NightlyController(Controller):
     def command(self):
         super().command(parse=nightly_command)
 
+    def require_trusted_user(self, login):
+        if not login or login.lower() not in self.trusted:
+            raise Rejected("PR Nightly requires membership in CI_TRUSTED_USERS.")
+
+    def authorize_nightly(self, pr, login):
+        if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != self.repo:
+            raise Rejected("PR must be open and target this repository.")
+        self.require_trusted_user(login)
+        if self.env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+            self.require_trusted_user(self.env.get("GITHUB_TRIGGERING_ACTOR"))
+
     def execute(self, action, pr, login, cid):
         if action != COMMAND and not action.startswith(COMMAND + " "):
             return super().execute(action, pr, login, cid)
@@ -226,8 +237,8 @@ class NightlyController(Controller):
         requested_cases = parse_case_spec(action.removeprefix(COMMAND + " "))
         case_spec = ",".join(requested_cases)
         requested_set = frozenset(requested_cases)
+        self.authorize_nightly(pr, login)
         sha, number = pr["head"]["sha"], pr["number"]
-        self.authorize(pr, login)
         # GitHub caps filtered run listings at 1,000 results. Filter the
         # workflow's unfiltered pages locally so older active runs are visible.
         for run in self.pages(f"/actions/workflows/{WORKFLOW}/runs", "workflow_runs"):
@@ -244,7 +255,9 @@ class NightlyController(Controller):
                 and (run.get("repository") or {}).get("full_name") == self.repo
             ):
                 return f"PR Nightly already requested: {run['html_url']}."
-        self.reauthorize(pr, login)
+        current = self.api("GET", f"/pulls/{number}")
+        if current["head"]["sha"] != sha or current["state"] != "open":
+            raise Rejected("PR changed; request Nightly again for the current head.")
         inputs = {
             "pr_number": str(number),
             "head_sha": sha,
@@ -275,9 +288,12 @@ class NightlyController(Controller):
         inputs = self.inputs()
         pr = self.api("GET", f"/pulls/{inputs['pr_number']}")
         login, case_spec = inputs["requester"], inputs["case_id"]
+        self.authorize_nightly(pr, login)
+        actor = self.env.get("GITHUB_ACTOR")
+        if actor != "github-actions[bot]":
+            self.require_trusted_user(actor)
         if pr["head"]["sha"] != inputs["head_sha"]:
             raise Rejected("PR head changed; request Nightly again.")
-        self.authorize(pr, login)
         comment = self.api("GET", f"/issues/comments/{inputs['comment_id']}")
         author = comment.get("user") or {}
         api_url = self.env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")

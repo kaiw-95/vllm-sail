@@ -86,20 +86,9 @@ pushes to shared branches; use follow-up commits for review changes.
 
 ## PPU CI commands
 
-Only users with repository write access (write, maintain, or admin) can request
-PPU CI, retry it, or request PR Nightly after an open PR meets both review requirements.
-
-- GitHub must report `APPROVED` under the **base branch's** review rules.
-  On `main` this currently requires three approvals, including applicable
-  Code Owner approval, and approval of the most recent reviewable push.
-  A base branch without a required-review rule can return a null decision,
-  which blocks these commands even for maintainers.
-- At least one repository writer's latest effective review must approve the
-  exact PR head SHA. If the base branch carries older approvals forward, they
-  can still count toward its total. After a new push, a writer must approve the
-  new commit before anyone can start CI for it.
-
-After an early request is declined, post a new comment once both requirements are met.
+On an open PR, repository writers and users in `CI_TRUSTED_USERS` can request
+PPU CI. The PR author can also request it once the non-draft PR has `ready` or
+`ready-run-all-tests`, or an approved review decision with a trusted approval.
 Post one of these exact commands as a new PR comment:
 
 | Command | Behavior |
@@ -107,16 +96,14 @@ Post one of these exact commands as a new PR comment:
 | `/ci run` | Test the current PR head using the CI lanes selected from the PR diff. |
 | `/ci run --allow-stale` | Run even when the PR is behind its base branch; no automatic merge is performed. |
 | `/ci retry` | Retry failed jobs in the latest run for the current head, falling back to a full rerun if GitHub rejects the partial rerun. |
-| `/ci cancel` | Repository writers can cancel active PPU CI runs, including older heads, even while review is pending. The author of a non-draft PR can also cancel with a `ready` or `ready-run-all-tests` label, or with an approved review decision and a repository writer's approval. |
+| `/ci cancel` | Request cancellation of active PPU CI runs for this PR, including older heads. |
 
 Push a new commit and post `/ci run` again to test it. Once a head has completed
-CI, repository writers can request another full run or use `/ci retry` for failed
-jobs. Successful builds are reused by partial retries while
+CI, only repository writers can request another full run; others should use
+`/ci retry` for failures. Successful builds are reused by partial retries while
 their wheel artifacts remain available (14-day retention). If they have expired,
 request a new build from a repository writer or push a new commit. Repository
-writers may also use GitHub's native Re-run controls. GitHub's **Re-run failed
-jobs** can reuse a previously successful validation job. The `/ci retry`
-command checks the current approval before requesting a rerun. Retry results update the
+writers may also use GitHub's native Re-run controls. Retry results update the
 `PPU CI` status and the bot's original `/ci run` reply, not the `/ci retry`
 acknowledgement.
 
@@ -161,7 +148,9 @@ The formal command path intentionally loads its executor from the default
 branch, so `/ci run` tests PR source but cannot exercise workflow definitions
 changed by that PR. For changes under `.github/workflows/**` or `scripts/ci/**`,
 a repository maintainer can add the `ci-preview` label to opt the PR into the
-`pull_request` route in `ppu-build-and-test.yaml`.
+`pull_request` route in `ppu-build-and-test.yaml`. This label is separate from
+`ready` and `ready-run-all-tests`: those labels only authorize the PR author to
+use the trusted default-branch `/ci` executor.
 
 The preview route uses the PR merge commit for workflow definitions and source,
 publishes its own wheel artifact, and runs pin UT and Recipe Fast Sanity.
@@ -213,8 +202,11 @@ after verifying the commands on the default branch.
 
 ### On-demand PR Nightly accuracy
 
-After PR approval, repository writers can
-request real-weight Nightly accuracy coverage with the following commands.
+Only GitHub users listed in the repository Actions variable `CI_TRUSTED_USERS`
+can request real-weight PR Nightly accuracy coverage. PR Nightly requires no
+review approval. Write, maintain and admin access alone do not grant access.
+Set the variable to comma-separated GitHub logins without spaces (case-insensitive).
+An empty or unset list disables PR Nightly requests.
 
 - Single case: `/ci run nightly <case>`
 - Multiple cases: `/ci run nightly <case1>,<case2>` (comma- or space-separated)
@@ -234,7 +226,7 @@ selection and the same run's wheels to that commit. Multiple cases execute
 through the Recipe Model Sanity lane. It reports the case results and
 Actions link on the PR, with published accuracy and failure details when
 available. It is a separate on-demand run outside the required `PPU CI` status.
-Use GitHub Actions to cancel or rerun it.
+Listed users with GitHub Actions rerun permission can also rerun it.
 
 ### Scheduled and DevOps Nightly accuracy
 
