@@ -124,7 +124,9 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
     add("vllm_sail.patch.utils", PATCH_REGISTRY=patch_utils_module.PATCH_REGISTRY)
     add("vllm_sail", envs=envs)
 
-    spec = importlib.util.spec_from_file_location("_test_sparse_mla_fp8_prefill", MODULE)
+    spec = importlib.util.spec_from_file_location(
+        "_test_sparse_mla_fp8_prefill", MODULE
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return NS(
@@ -209,9 +211,9 @@ def test_install_replaces_targets_and_records_the_originals(fp8_prefill):
     assert module._upstream_use_fp8_mixed_batch is fp8_prefill.use_fp8_mixed_batch
     assert module._upstream_bf16_flash_mla_kernel is fp8_prefill.kernel
 
-    marker = getattr(upstream.use_fp8_mixed_batch, "__vllm_sail_patch__")
+    marker = upstream.use_fp8_mixed_batch.__vllm_sail_patch__
     assert marker[MIXED_TARGET] is fp8_prefill.use_fp8_mixed_batch
-    marker = getattr(installed, "__vllm_sail_patch__")
+    marker = installed.__vllm_sail_patch__
     assert marker[KERNEL_TARGET] is fp8_prefill.kernel
 
     records = {r.target: r for r in utils.PATCH_REGISTRY}
@@ -429,7 +431,9 @@ def test_platform_is_only_touched_inside_the_bodies():
             continue
         for call in ast.walk(node):
             if isinstance(call, ast.Attribute) and call.attr == "is_ppu":
-                raise AssertionError(f"module-scope platform access at line {call.lineno}")
+                raise AssertionError(
+                    f"module-scope platform access at line {call.lineno}"
+                )
 
 
 @pytest.mark.upstream_source
