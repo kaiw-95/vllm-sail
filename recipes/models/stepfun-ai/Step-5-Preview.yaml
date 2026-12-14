@@ -58,6 +58,8 @@ variants:
     extra_args: []
     extra_env: {}
   w8a8_int8:
+    sources:
+      modelscope: T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology:

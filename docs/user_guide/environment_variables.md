@@ -42,7 +42,6 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT` | `1` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT` | Fuse activation and the second MoE GEMM's input quantization into DeepGEMM's SiLU/SiTU kernel for FP8 and MXFP4 experts; BF16 experts, unquantized dense MLPs and shared experts use its values-only epilogue. |
 | `VLLM_SAIL_USE_PLA` | `1` | `0`, `1` | `VLLM_PPU_USE_PLA` | Allow PLA linear-attention paths where available. |
 | `VLLM_SAIL_USE_DEEPSELECT` | `1` | `0`, `1` | `VLLM_PPU_USE_DEEPSELECT` | Allow the SAIL DeepSelect top-k backend for sparse indexers on Zhenwu M890. |
-| `VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL` | `1` | `0`, `1` | `VLLM_PPU_KIMI_K3_MOE_SEQUENCE_PARALLEL` | Shard MoE input tokens across TP ranks for Kimi K3 MegaMoE PP>1 configurations instead of replicating the full sequence on every rank; `0` restores the replicated-token path. |
 | `VLLM_GDN_DECODE_KERNEL` | `auto` | `auto`, `cuda`, `pla`, `triton` | — | Select the GDN decode kernel independently of prefill and KDA (shared upstream name). |
 | `VLLM_SAIL_QSA_KERNEL` | `auto` | `auto`, `cuda`, `triton` | `VLLM_PPU_QSA_KERNEL` | Select the Qwen4Exp QSA sparse-attention kernel (`cuda` selects FA3's QSA path when supported). |
 | `VLLM_SAIL_FUSED_RMSNORM_QUANT` | `0` | `0`, `1` | `VLLM_PPU_FUSED_RMSNORM_QUANT` | Enable supported fused RMSNorm and quantization paths. |
@@ -58,7 +57,7 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_DISABLE_MEGA_MHC` | `0` | `0`, `1` | `VLLM_PPU_DISABLE_MEGA_MHC`, `SAIL_DISABLE_MEGA_MHC` | Disable the PPU DeepGEMM Mega mHC kernel on Zhenwu M890 and fall back to the upstream TileLang mHC path. |
 | `VLLM_SAIL_FUSED_NORM_ROPE_ATTN` | `0` | `0`, `1` | `VLLM_PPU_FUSED_NORM_ROPE_ATTN` | Opt into the PPU fused norm-rope sparse-attention path; requires `VLLM_SAIL_PPU_KV_MXFP8=1`, a compatible `flash_mla` wheel, and supported V4.1 topology. |
 | `VLLM_SAIL_PPU_KV_MXFP8` | `0` | `0`, `1` | `VLLM_PPU_PPU_KV_MXFP8` | Select the 528-byte V4.1 MXFP8 KV record required by the fused decode kernel instead of the default 584-byte V4 record (read once per process). |
-| `VLLM_SAIL_PPU_KV_NVFP4` | `0` | `0`, `1` | `VLLM_PPU_PPU_KV_NVFP4` | Opt into a 288-byte NVFP4 record for the compressed KV cache while keeping 528-byte MXFP8 for the sliding-window cache; requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, `VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu M890 (capability 8.9), and `sliding_window % 8 == 0` (lossy). |
+| `VLLM_SAIL_PPU_KV_NVFP4` | `0` | `0`, `1` | `VLLM_PPU_PPU_KV_NVFP4` | Compressed KV encoding for non-INT8 W8A8 weights: unset or explicit `0` selects MXFP8/528B; explicit `1` enables NVFP4/288B. Explicit SAIL values override PPU aliases. INT8 W8A8 weights always use integer KV regardless of this switch. NVFP4 requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, `VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu-M890 (capability 8.9) and `sliding_window % 8 == 0` (lossy). |
 | `VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE` | `0` | `0`, `1` | `VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE` | Use exact per-token FP32 output scales per WV group instead of packed per-32 UE8M0 scales in fused V4.1 attention; requires Zhenwu M890 (capability 8.9) and a compatible `flash_mla` wheel. |
 
 ## GLM-5-Next kpool

@@ -110,29 +110,39 @@ acknowledgement.
 The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
-access and an explicitly verified checkout SHA. Authorization and reporting
-run separately on GitHub-hosted runners using default-branch code.
+access and an explicitly verified checkout SHA. Authorization and reporting use
+default-branch code, separate from PR code. Approval notifications stay on
+GitHub-hosted runners; command handling, validation and reporting run in
+isolated containers on `sail-cluster`.
 
-The Python 3.10–3.13 CPU matrix and PPU pin-UT lane run through the same
-authorized `/ci run`; opening or updating a PR does not start them. CPU UT
-selects every test that needs no torch, vLLM, upstream checkout or device.
-Source-marked, runtime-dependent and device-marked UT run only in pin-UT with
-the exact upstream source prepared. The two selections do not overlap and
-jointly cover the UT directory. CPU tests still run when non-impacting changes
-skip the PPU stages, and also support main/master pushes and manual dispatch.
+The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
+targeting `main` or `master` and pushes to either branch. It also supports
+manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref across
+Python 3.10–3.13 and gates the PR with a single `CPU UT` check, independently
+of `/ci run`.
+
+An authorized [`/ci run`](.github/workflows/ppu-pr-ci.yaml) runs the PPU
+hardware lanes and reports `PPU CI`. For PRs targeting `main` or `master`,
+`/ci run` skips the duplicate `CPU UT` job; PRs targeting other branches (such as
+release branches) still run `CPU UT` inside `/ci run`. `/ci run` skips the PPU
+stages when the changes do not affect PPU runtime, builds or recipes. `CPU UT`
+selects tests that need no torch, vLLM, upstream checkout or device. `PPU pin UT`
+selects the remaining source, runtime and device tests with the exact upstream
+checkout prepared. The selections do not overlap and together cover the UT
+directory.
 
 For PRs targeting the default branch, a complete diff limited to
 `tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under
-`tests/upstream_reuse/config_fixtures/` runs only the upstream reuse test lane.
+`tests/upstream_reuse/config_fixtures/` selects only the upstream reuse test lane
+in `PPU CI`.
 That lane checks the harness and runs strict upstream reuse on M890 with
 verified wheels. The PR head must use the same reuse launcher as the
 default-branch executor. A different or unverifiable launcher keeps the regular
 CI selection. A missing or incomplete diff uses the full PR CI path.
 `ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
 
-Manually dispatch PPU ops tests (`ppu-ops-tests.yaml`) in GitHub Actions for
-operator tests. Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or
-model tests on existing builds.
+Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
+existing builds.
 
 The formal command path intentionally loads its executor from the default
 branch, so `/ci run` tests PR source but cannot exercise workflow definitions
@@ -162,9 +172,8 @@ still supply the upstream vLLM wheel. The build requires the exact upstream
 commit, matching vLLM build fingerprint and a verified wheel containing the
 Rust frontend. A match skips the upstream source and Rust build while compiling
 the SAIL extensions from the commit under test.
-For tag-referenced build images, the hosted runner records the running
-container's immutable Docker image ID. If the ID is unavailable, the build
-compiles from source.
+For tag-referenced build images, the build uses the running container's
+immutable Docker image ID when available. Otherwise it compiles from source.
 
 The PR Fast Sanity lane runs when `PPU_RECIPE_PUBLIC_ENABLED` is unset or set to
 `true`. Setting it to `false` disables the lane. The PPU CI gate still requires
@@ -197,19 +206,20 @@ Repository writers can request real-weight Nightly accuracy coverage on a PR:
 
 - Single case: `/ci run nightly <case>`
 - Multiple cases: `/ci run nightly <case1>,<case2>` (comma- or space-separated)
-- Full Recipe Nightly matrix: `/ci run nightly all` (runs all Recipe
-  `model_sanity` policies, matching scheduled Nightly; legacy accuracy cases
-  remain available by explicit case ID)
+- Full Recipe Nightly matrix: `/ci run nightly all` (runs the scheduled Recipe
+  `model_sanity` matrix)
 
-Use a Recipe policy slug with a `model_sanity` tier (for example, `glm-5.3`) or
-an exact legacy accuracy case ID (for example, `deepseek-v4-int8-dp-ep`).
+Use a Recipe policy slug with a `model_sanity` tier (for example, `glm-5.3`).
+Legacy accuracy case IDs are retired from PR Nightly and are rejected. Both
+explicit requests and `all` require `PPU_RECIPE_PUBLIC_ENABLED=true`; there is
+no legacy fallback when Recipe is disabled or selection fails.
 Posting `/ci run nightly` returns usage help and links to the
 [Nightly case matrix](tests/ppu/README.md) without dispatching a run. A
 different configuration of the same model may have a different case ID.
 
 The Nightly workflow runs from the default branch and pins the PR head, case
 selection and the same run's wheels to that commit. Multiple cases execute
-serially across legacy and Recipe lanes. It reports the case results and
+through the Recipe Model Sanity lane. It reports the case results and
 Actions link on the PR, with published accuracy and failure details when
 available. It is a separate on-demand run outside the required `PPU CI` status.
 Use GitHub Actions to cancel or rerun it.
@@ -225,7 +235,9 @@ version. Set `PPU_NIGHTLY_SCHEDULE_DISABLED=true` to turn off cron dispatches.
 Use `gh workflow run ppu-accuracy-nightly.yaml --ref <branch>` to select the
 workflow and runtime version. For a prebuilt image, pass `skip_wheel_build=true`
 and an `image_tag` or `image_digest` using `-f`. Select an older source revision
-from the same version with `target_ref`.
+from the same version with `target_ref`. On `main`, an empty `models` input
+selects `recipe:all` in both wheel modes. Use `recipe:<slug1,slug2>` for a
+subset of `model_sanity` policies; unprefixed catalog keys are not accepted.
 
 Runner configuration uses `PPU_CI_RUNTIME_IMAGE` for `main` and
 `PPU_CI_RUNTIME_IMAGE_V034` for `v0.34.0`. Overrides target the configured
@@ -238,23 +250,39 @@ enabling the default-branch cron fan-out.
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to
-`light_perf:deepseek-v4.1-flash` and build wheels from the selected ref. This runs
-the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. Future decode
+`light_perf:<policy-slug>` and build wheels from the selected ref. Use
+`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 prefill
+cases on eight M890 devices. Future decode
 coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
-checked-in baseline. The scheduled lane is controlled by
-`SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`.
+checked-in baseline. The default-branch cron runs every eligible M890 policy
+with a `light_perf` tier when `PPU_RECIPE_PUBLIC_ENABLED=true`, through
+`SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`. Each selected
+policy runs every `--case` in its benchmark preset. Record the median for each
+case in the policy's baseline under `tests/e2e/perf/baselines/890p/`.
 
-The recipe container entrypoint can capture a replacement baseline on an
-M890 runtime. Set `TIER=light_perf` and
-`PPU_LIGHT_PERF_CAPTURE_BASELINE=true` with the verified wheels, model cache and
-recipe paths. Keep the raw results under the run directory and commit the
-generated baseline JSON under `tests/e2e/perf/baselines/890p/`.
-`PPU_LIGHT_PERF_LOCAL_CHECKPOINT` can point to the mounted checkpoint export for
-this capture. Nightly uses the recorded content hashes to report any
-differences in model or tokenizer files alongside the latency results.
+To see the complete M890 benchmark command before running it, resolve the
+policy's `prefill_light_perf` preset from the repository root.
+
+```bash
+python3 scripts/ci/ppu_recipe.py resolve \
+  --recipe recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml \
+  --policy tests/ppu/policy/models/deepseek-v4.1-flash.yaml \
+  --tier light_perf | python3 -c 'import json, shlex, sys; print(shlex.join(json.load(sys.stdin)["argv"]))'
+```
+
+The four `--case` arguments come from `presets.prefill_light_perf.command`.
+They run in one TP8 invocation using the default variant's MXFP4 checkpoint.
+To preview the command with a mounted checkpoint, add `--model-dir /path/to/checkpoint`
+to the resolver invocation.
+
+To capture a replacement baseline on M890, run the recipe container entrypoint
+with verified wheels, `TIER=light_perf` and `PPU_LIGHT_PERF_CAPTURE_BASELINE=true`.
+For a mounted export, set `PPU_LIGHT_PERF_LOCAL_CHECKPOINT` to its absolute
+path. Review the timing results and promote `deepseek-v4.1-flash-light-perf.json`
+from `$RESULTS_DIR/results/` to `tests/e2e/perf/baselines/890p/`.
 
 ## Reporting issues
 

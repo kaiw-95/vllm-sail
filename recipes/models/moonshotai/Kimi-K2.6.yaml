@@ -49,6 +49,8 @@ variants:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
   w4a8_int8:
+    sources:
+      modelscope: T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
     precision: w4a8_int8
     hardware: zhenwu_810e
     topology:

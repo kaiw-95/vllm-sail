@@ -38,6 +38,7 @@ SETUP = (
 )
 LIGHT_PERF = (
     "light_perf_measurement_failed",
+    "light_perf_measurement_oom",
     "light_perf_measurement_timeout",
     "light_perf_measurement_unstable",
     "light_perf_regression",
@@ -54,17 +55,18 @@ def runtime_failure_phase(reason):
     return "unknown"
 
 
-def evidence(root, model, prefix, run_id, attempt):
-    report = json_file(root / f"{prefix}-{model}-{run_id}-{attempt}" / "summary.json")
-    if prefix == "ppu-recipe-model_sanity" and report.get("model_key") != model:
+def evidence(root, model, run_id, attempt):
+    report = json_file(
+        root / f"ppu-recipe-model_sanity-{model}-{run_id}-{attempt}" / "summary.json"
+    )
+    if report.get("model_key") != model:
         raise ValueError("Recipe model mismatch")
     status, reason = report["status"], report["failure_reason"]
     gsm8k = report["gsm8k"]
     if not isinstance(gsm8k, dict):
         raise ValueError("Invalid public GSM8K summary")
     if status == "pass" and (
-        gsm8k.get("gate") != "pass"
-        or (prefix == "ppu-recipe-model_sanity" and report.get("micro_e2e") != "pass")
+        gsm8k.get("gate") != "pass" or report.get("micro_e2e") != "pass"
     ):
         raise ValueError("Missing passing gate evidence")
 
@@ -94,11 +96,9 @@ def failure(model, phase):
     return {"model": model, "status": "fail", "phase": phase}
 
 
-def light_perf_evidence(root, run_id, attempt):
+def light_perf_evidence(root, model, run_id, attempt):
     report = json_file(
-        root
-        / f"ppu-recipe-light_perf-deepseek-v4.1-flash-{run_id}-{attempt}"
-        / "summary.json"
+        root / f"ppu-recipe-light_perf-{model}-{run_id}-{attempt}" / "summary.json"
     )
     status = report["status"]
     if status == "pass" and not report["cases"]:
@@ -114,10 +114,8 @@ def light_perf_evidence(root, run_id, attempt):
 
 def collect(root):
     _, _, _, run_id = public_context()
-    legacy = keys("NOTIFY_LEGACY_MATRIX", "model")
     recipe = keys("NOTIFY_RECIPE_MATRIX", "key")
     recipe_810e = keys("NOTIFY_RECIPE_810E_MATRIX", "key")
-    legacy_jobs = {f"Accuracy {key} / Accuracy {key}": key for key in legacy}
     recipe_jobs = {
         f"Recipe model sanity & micro-E2E / Model sanity & micro-E2E {key}": key
         for key in recipe
@@ -128,17 +126,18 @@ def collect(root):
             for key in recipe_810e
         }
     )
-    light_perf = os.environ.get("NOTIFY_LIGHT_PERF_SELECTED") == "true"
-    light_perf_job = (
-        "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
-    )
-    light_perf_key = "deepseek-v4.1-flash-light-perf"
-    selected_keys = (
-        legacy + recipe + recipe_810e + ([light_perf_key] if light_perf else [])
-    )
-    expected_jobs = set(legacy_jobs) | set(recipe_jobs)
-    if light_perf:
-        expected_jobs.add(light_perf_job)
+    light_perf_models = os.environ.get("NOTIFY_LIGHT_PERF_MODELS")
+    light_perf = light_perf_models.split(",") if light_perf_models else []
+    if len(light_perf) != len(set(light_perf)) or any(
+        not MODEL.fullmatch(key) for key in light_perf
+    ):
+        raise ValueError("Invalid lightweight performance selection")
+    light_perf_jobs = {
+        f"Lightweight Performance Regression / Light perf {key}": key
+        for key in light_perf
+    }
+    selected_keys = recipe + recipe_810e + [f"{key}-light-perf" for key in light_perf]
+    expected_jobs = recipe_jobs.keys() | light_perf_jobs.keys()
     jobs, elapsed = run_jobs(expected_jobs)
     build = os.environ["NOTIFY_BUILD_RESULT"]
     skip_build = os.environ.get("NOTIFY_SKIP_BUILD") == "true"
@@ -154,31 +153,22 @@ def collect(root):
         ]
     else:
         results = []
-        for selected, prefix in (
-            (legacy_jobs, "ppu-nightly-legacy"),
-            (recipe_jobs, "ppu-recipe-model_sanity"),
-        ):
-            for name, key in selected.items():
-                results.append(
-                    model_result(
-                        key,
-                        jobs.get(name),
-                        partial(evidence, root, key, prefix, run_id),
-                    )
-                )
-        if light_perf:
+        for name, key in recipe_jobs.items():
+            results.append(
+                model_result(key, jobs.get(name), partial(evidence, root, key, run_id))
+            )
+        for name, key in light_perf_jobs.items():
             results.append(
                 model_result(
-                    light_perf_key,
-                    jobs.get(light_perf_job),
-                    partial(light_perf_evidence, root, run_id),
+                    f"{key}-light-perf",
+                    jobs.get(name),
+                    partial(light_perf_evidence, root, key, run_id),
                 )
             )
         if not results:
             results.append(failure("model-matrix", "selection"))
         if all(row["status"] == "pass" for row in results) and (
-            os.environ["NOTIFY_LEGACY_RESULT"] == "failure"
-            or os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
+            os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
         ):
             results.append(failure("model-matrix", "matrix"))
     return {"elapsed_s": elapsed, "results": results}

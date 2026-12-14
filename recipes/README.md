@@ -40,5 +40,4 @@ python3 scripts/ci/ppu_recipe.py export --format bundle-v1 --output recipes-bund
 
 Use the variant's `sources` for public downloads. The `hf_model_id` field
 records the runtime checkpoint identifier. The default bundle omits variants
-marked `ci_only`, such as Kimi-K3 W4A8-INT8 while its checkpoint is unavailable
-for anonymous download.
+marked `ci_only`, such as the Qwen3.8-27B TP1 probe.

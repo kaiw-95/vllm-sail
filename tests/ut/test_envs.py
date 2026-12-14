@@ -39,7 +39,6 @@ BOOL_DEFAULTS = {
     "DISABLE_MOE_WNA16_CUDA": False,
     "FORCE_MOE_WNA16_CUDA": False,
     "ENABLE_MOE_MARLIN": False,
-    "KIMI_K3_MOE_SEQUENCE_PARALLEL": True,
     "DISABLE_MEGA_MHC": False,
     "USE_TRITON_INT8_QUANT": True,
     "ENABLE_FP8_TO_INT8": False,
@@ -155,6 +154,10 @@ def test_step5_prefill_resident_score_accepts_release_v1_alias(monkeypatch):
 @pytest.mark.parametrize(
     "suffix",
     [
+        "MEGA_ATTN_CACHE_WO_A",
+        "MEGA_ATTN_INT8_WO_A",
+        "MEGA_ATTN_INT_KV_PACKED",
+        "MEGA_ATTN_DIRECT_INT_KV",
         "STEP5_FUSED_NORM",
         "STEP5_DSA_SCORE_MQA",
         "STEP5_DSA_SCORE_MQA_BQ",

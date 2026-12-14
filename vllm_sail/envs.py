@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     VLLM_SAIL_DISABLE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
-    VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL: bool = True
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
@@ -494,20 +493,6 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Zhenwu M890."
         ),
     ),
-    # MoE-local sequence sharding for eligible Kimi K3 MegaMoE TP/PP
-    # configurations by default; set to 0 to restore the replicated-token
-    # path. The decoder and pipeline boundaries still operate on the full
-    # sequence.
-    _bool_spec(
-        "VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL",
-        section="Backend selection",
-        default=True,
-        description=(
-            "Shard MoE input tokens across TP ranks for Kimi K3 MegaMoE "
-            "PP>1 configurations instead of replicating the full sequence "
-            "on every rank; `0` restores the replicated-token path."
-        ),
-    ),
     # Shared upstream name; PPU extends the choices through its general plugin.
     _choice_spec(
         "VLLM_GDN_DECODE_KERNEL",
@@ -622,20 +607,21 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "once per process)."
         ),
     ),
-    # Compressed-KV record for the fused V4.1 path: True -> 288B NVFP4 record
-    # for the compressed cache only, while the sliding-window cache keeps the
-    # 528B MXFP8 record. Requires master switch, VLLM_SAIL_PPU_KV_MXFP8=1,
-    # capability 8.9 (ZW-M890P) and sliding_window % 8 == 0.
+    # INT8 W8A8 weights always use integer KV; this switch and its PPU aliases affect only non-INT8 weights.
+    # Non-INT8 weights default to compressed MXFP8/528B; NVFP4/288B requires opt-in.
+    # NVFP4 requires the main switch, 528B SWA main records, SM89 and sliding_window % 8 == 0.
     _bool_spec(
         "VLLM_SAIL_PPU_KV_NVFP4",
         section="DeepSeek V4.1",
         default=False,
         description=(
-            "Opt into a 288-byte NVFP4 record for the compressed KV cache "
-            "while keeping 528-byte MXFP8 for the sliding-window cache; "
-            "requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
-            "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu M890 (capability 8.9), and "
-            "`sliding_window % 8 == 0` (lossy)."
+            "Compressed KV encoding for non-INT8 W8A8 weights: unset or explicit `0` "
+            "selects MXFP8/528B; explicit `1` enables NVFP4/288B. "
+            "Explicit SAIL values override "
+            "PPU aliases. INT8 W8A8 weights always use integer KV regardless of this switch. "
+            "NVFP4 requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
+            "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu-M890 (capability 8.9) "
+            "and `sliding_window % 8 == 0` (lossy)."
         ),
     ),
     # Output FP8 scale format of the fused V4.1 norm-rope attention kernel.
