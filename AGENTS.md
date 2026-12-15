@@ -18,8 +18,6 @@ User-facing overview: [README.md](README.md). Contribution workflow:
   accept only the `VLLM_SAIL_*` names.
 - Declare runtime variables in `vllm_sail/envs.py` and keep their access lazy.
   Preview runtime variable changes with `python tools/render_env_docs.py`.
-  Follow [Generated public references](docs/developer_guide/public_references.md)
-  for local outputs, PR review, and Wiki publication.
 
 ## Verification
 

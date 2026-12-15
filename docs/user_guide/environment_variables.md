@@ -14,4 +14,4 @@ python tools/render_env_docs.py --check
 ```
 
 Open `docs/user_guide/environment_variables.generated.md`, or pass
-`--output -` for stdout. See [publishing and migration](../developer_guide/public_references.md).
+`--output -` for stdout.

@@ -14,4 +14,4 @@ python3 scripts/ci/ppu_recipe.py render-matrix --check
 ```
 
 Use the PR's Recipe CI Validate summary and `public-docs` artifact to review
-changes. See [publishing and migration](../../docs/developer_guide/public_references.md).
+changes.
