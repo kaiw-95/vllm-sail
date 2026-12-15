@@ -81,6 +81,7 @@ def test_summary_bounds_diffs_and_preserves_command_diff(tmp_path):
     (tmp_path / "resolved-command-diff.md").write_text(resolved, encoding="utf-8")
     tip = public_docs.summarize(tmp_path, base)
     assert "matches the PR base" in tip
+    assert "<pre>--- base\n+++ proposed\n@@ -0,0 +1 @@\n+" in tip
     assert "&lt;test&gt;" in tip
     assert tip.endswith(resolved)
     assert len(tip.encode("utf-8")) < 65_000

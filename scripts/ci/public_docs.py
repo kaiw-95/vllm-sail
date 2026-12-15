@@ -123,6 +123,7 @@ def summarize(directory: Path, base: Path) -> str:
                         current.splitlines(),
                         fromfile="base",
                         tofile="proposed",
+                        lineterm="",
                     )
                 )
             )
