@@ -28,8 +28,9 @@ From the repository root:
 .venv-test/bin/pre-commit run --files path/to/changed_file.py
 ```
 
-CPU CI runs on Python 3.12 with only `requirements/dev.txt` installed.
+The PR CPU job runs on Python 3.12 with only `requirements/dev.txt` installed.
 This merge gate must pass without torch, vLLM or a device.
+Weekly compatibility tests cover Python 3.10, 3.11 and 3.13.
 Never add imports or test dependencies that break that contract.
 
 `tests/e2e` and `@pytest.mark.ppu` require device verification. Skips are not

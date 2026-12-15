@@ -76,9 +76,16 @@ not establish that module imports, patch installation or device inference work.
 ### CI jobs
 
 The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
-`pull_request` for PRs targeting `main` or `master` and on `push` to either
-branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
+`pull_request` for PRs targeting `main` or `master` and via the
+[push workflow](../../.github/workflows/ut-main.yaml) on either branch.
+It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
 on the Python 3.12 result for the PR merge ref, independently of `/ci run`.
+PR and protected branch uploads use the same `cpu-ut` Codecov flag.
+Only the separate protected branch uploader receives OIDC permissions.
+
+The [weekly compatibility workflow](../../.github/workflows/ut-compat.yaml)
+runs the same CPU selection on Python 3.10, 3.11 and 3.13 on the default
+branch. These runs neither gate PRs nor upload coverage.
 
 An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
 hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs

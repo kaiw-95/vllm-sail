@@ -1400,22 +1400,93 @@ def test_cpu_ut_base_image_composite_builds_and_summarizes_meta_tags(tmp_path):
     ]
 
 
+def test_cpu_compatibility_runs_only_on_schedule():
+    schedule = workflow("ut-compat.yaml")
+    assert set(schedule[True]) == {"schedule"}
+    assert schedule[True]["schedule"][0]["cron"]
+    assert schedule["permissions"] == {"contents": "read"}
+    (job,) = schedule["jobs"].values()
+    assert job["uses"] == "./.github/workflows/ut.yaml"
+    assert job["with"] == {"python_version": "${{ matrix.python-version }}"}
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"python-version": ["3.10", "3.11", "3.13"]},
+    }
+    config = workflow("ut.yaml")
+    cpu = config["jobs"]["cpu-unit-tests"]
+    groups = set()
+    for version in job["strategy"]["matrix"]["python-version"]:
+        context = {
+            "github.event_name": "schedule",
+            "github.ref": "refs/heads/main",
+            "inputs.python_version": version,
+        }
+        assert expression(cpu["env"]["CPU_PYTHON"], context) == version
+        groups.add(
+            re.sub(
+                r"\$\{\{.*?\}\}",
+                lambda m, context=context: expression(m[0], context),
+                config["concurrency"]["group"],
+            )
+        )
+    assert len(groups) == 3
+
+
+def test_cpu_coverage_auth_is_isolated_to_protected_branch_pushes():
+    config = workflow("ut.yaml")
+    assert all("permissions" not in job for job in config["jobs"].values())
+    steps = config["jobs"]["cpu-unit-tests"]["steps"]
+    upload = find_step(steps, uses="codecov/codecov-action@v5")
+    save = find_step(steps, uses="actions/upload-artifact@v4")
+    assert save["continue-on-error"] is True
+    assert save["with"]["path"] == "coverage.xml"
+    gate = config["jobs"]["cpu-ut-gate"]
+    for event in ("pull_request", "workflow_dispatch", "push", "schedule"):
+        context = {"github.event_name": event}
+        assert expression(upload["if"], context) == (
+            event in {"pull_request", "workflow_dispatch"}
+        )
+        assert expression(save["if"], context) == (event == "push")
+        assert expression(gate["if"], context) == (event != "schedule")
+
+    main = workflow("ut-main.yaml")
+    assert main[True] == {"push": {"branches": ["main", "master"]}}
+    assert main["permissions"] == {"contents": "read"}
+    assert main["jobs"]["tests"] == {"uses": "./.github/workflows/ut.yaml"}
+    coverage = main["jobs"]["coverage"]
+    assert coverage["needs"] == "tests"
+    assert coverage["continue-on-error"] is True
+    assert coverage["permissions"] == {"contents": "read", "id-token": "write"}
+    checkout, download, publish = coverage["steps"]
+    assert checkout["uses"] == "actions/checkout@v4"
+    assert checkout["with"] == {"persist-credentials": False}
+    assert download["uses"] == "actions/download-artifact@v4"
+    assert download["with"] == {"name": save["with"]["name"]}
+    assert publish["uses"] == upload["uses"]
+    assert publish["with"] == {
+        "use_oidc": True,
+        "files": "coverage.xml",
+        "flags": upload["with"]["flags"],
+        "fail_ci_if_error": False,
+    }
+
+
 def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     config = workflow("ut.yaml")
     triggers = config[True]
     assert set(triggers) == {
         "pull_request",
-        "push",
         "workflow_call",
         "workflow_dispatch",
     }
-    for event in ("pull_request", "push"):
-        assert triggers[event] == {"branches": ["main", "master"]}
+    assert triggers["pull_request"] == {"branches": ["main", "master"]}
     assert "secrets" not in triggers["workflow_call"]
+    assert triggers["workflow_call"]["inputs"]["python_version"]["default"] == "3.12"
     assert triggers["workflow_call"]["inputs"]["pr_head_sha"]["default"] == ""
     assert config["permissions"] == {"contents": "read"}
     cpu = config["jobs"]["cpu-unit-tests"]
-    assert cpu["name"] == "CPU UT (Python 3.12)"
+    assert expression(cpu["env"]["CPU_PYTHON"], {}) == "3.12"
+    assert cpu["name"] == f"CPU UT (Python {cpu['env']['CPU_PYTHON']})"
     assert cpu["runs-on"] == "sail-cluster"
     assert cpu["container"] == {"image": "ghcr.io/vllm-project/vllm-sail/cpu-ut:latest"}
     assert cpu["defaults"] == {"run": {"shell": "bash"}}
@@ -1435,7 +1506,7 @@ def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     )
     assert not any("apt-get" in s.get("run", "") for s in cpu["steps"])
     activate = next(s for s in cpu["steps"] if "venv_bin=" in s.get("run", ""))
-    assert 'venv_bin="/opt/cpu-ut/venv/3.12/bin"' in activate["run"]
+    assert 'venv_bin="/opt/cpu-ut/venv/${CPU_PYTHON}/bin"' in activate["run"]
     assert 'test -x "$venv_bin/python"' in activate["run"]
     assert 'printf \'%s\\n\' "$venv_bin" >> "$GITHUB_PATH"' in activate["run"]
     assert "pytest-xdist" in (ROOT / "requirements/dev.txt").read_text().splitlines()
@@ -1456,7 +1527,11 @@ def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
         s for s in cpu["steps"] if "importlib.util.find_spec" in s.get("run", "")
     )
     assert 'for tool in ("cmake", "c++", "make"):' in require["run"]
-    assert "sys.version_info[:2] == (3, 12)" in require["run"]
+    assert (
+        "sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))"
+        in require["run"]
+    )
+    assert 'os.environ["CPU_PYTHON"]' in require["run"]
     assert 'env={"PATH": os.defpath}' in require["run"]
     for package in ("torch", "vllm"):
         assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
@@ -1465,8 +1540,25 @@ def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     cov_header, wrapper = cov_step["run"].split("\n", 1)
     assert cov_header.endswith(" <<'PY'")
     tokens = shlex.split(cov_header.removesuffix(" <<'PY'"))
-    assert tokens[:4] == ["python", "-", "-m", "pytest"]
-    assert {"--cov=vllm_sail", "--cov-branch", "--cov-report=xml"} <= set(tokens)
+    assert tokens == [
+        "python",
+        "-",
+        "-m",
+        "pytest",
+        "tests/ut",
+        "-q",
+        "-rs",
+        "-m",
+        "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89",
+        "-n",
+        "6",
+        "--dist",
+        "worksteal",
+        "--cov=vllm_sail",
+        "--cov-branch",
+        "--cov-report=term-missing",
+        "--cov-report=xml",
+    ]
     assert wrapper.endswith("\nPY\n")
     wrapper_body = wrapper.removesuffix("PY\n")
     assert "libc.prctl(36, 1, 0, 0, 0)" in wrapper_body
@@ -1574,20 +1666,19 @@ def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
-    assert "if" not in coverage
     assert coverage["with"] == {
         "files": "coverage.xml",
         "override_commit": "${{ inputs.pr_head_sha }}",
         "override_branch": "${{ inputs.pr_head_ref }}",
         "override_pr": "${{ inputs.pr_number }}",
-        "flags": "python-3.12",
+        "flags": "cpu-ut",
         "fail_ci_if_error": False,
     }
 
     gate = config["jobs"]["cpu-ut-gate"]
     assert gate["name"] == "CPU UT"
     assert gate["needs"] == ["cpu-unit-tests"]
-    assert gate["if"] == "always()"
+    assert gate["if"] == "always() && github.event_name != 'schedule'"
     _assert_cluster_runner_container(gate)
     step = gate["steps"][0]
     assert step["env"]["CPU_RESULT"] == "${{ needs.cpu-unit-tests.result }}"
