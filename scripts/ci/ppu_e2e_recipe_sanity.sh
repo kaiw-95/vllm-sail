@@ -136,7 +136,9 @@ def source_record(relative):
 
 
 try:
-    recipes = root / "tests/ppu/recipes"
+    # The trusted entrypoint may run against a release checkout.
+    recipes = root / ("tests/ppu/recipes" if recipe.startswith("tests/ppu/recipes/") else "recipes/models")
+    (root / recipe).resolve(strict=True).relative_to(recipes)
     if not recipes.is_dir() or recipes.is_symlink():
         raise ValueError("invalid recipes tree")
     tree_digest = hashlib.sha256()
@@ -325,7 +327,7 @@ if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" =
 else
     assets_map="$(mktemp "${TMPDIR:-/tmp}/ppu-recipe-assets.XXXXXX")"
     trap 'rm -f -- "${assets_map}"' EXIT
-    python - "${MODEL_ID}" "${TIER}" "${CI_SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" "${assets_map}" <<'PY'
+    python - "${MODEL_ID}" "${CI_SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" "${assets_map}" <<'PY'
 import json
 import os
 import sys
@@ -334,11 +336,11 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-model_id, tier, catalog_path, output_path = sys.argv[1:]
+model_id, catalog_path, output_path = sys.argv[1:]
 try:
     snapshot_download(repo_id=model_id, local_files_only=True)
 except LocalEntryNotFoundError:
-    if os.environ.get("PPU_CI_RECIPE_HARDWARE") != "zhenwu_810e" or tier == "light_perf":
+    if os.environ.get("PPU_CI_RECIPE_HARDWARE") != "zhenwu_810e":
         raise
     catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
     entry = catalog.get(model_id)
@@ -369,12 +371,14 @@ record_phase recipe_validation
 python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-parser
 
 if [[ "${TIER}" == "light_perf" ]]; then
-    if [[ -n "${assets_map}" ]]; then
-        rm -f -- "${assets_map}"
-        trap - EXIT
-    fi
     record_phase light_perf_measurement
     capture_args=()
+    if [[ -s "${assets_map}" ]]; then
+        mv -- "${assets_map}" "${RESULTS_DIR}/checkpoint-assets.json"
+        capture_args+=(--assets-map "${RESULTS_DIR}/checkpoint-assets.json")
+    elif [[ -n "${assets_map}" ]]; then
+        rm -f -- "${assets_map}"
+    fi
     if [[ "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
         capture_args+=(--capture-baseline)
         if [[ -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
