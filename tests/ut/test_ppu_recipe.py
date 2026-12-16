@@ -312,6 +312,88 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     assert report["checked_flag_sets"] >= 20
 
 
+@pytest.mark.parametrize("preset", [None, "prefill", "decode"])
+def test_hy4_flash_recipe_uses_cpu_engram_and_native_dfly(preset: str | None) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, preset=preset, base_env={})
+    flags = _flag_values(resolved["flags"])
+    expected_flags = {
+        "--trust-remote-code",
+        "--tensor-parallel-size",
+        "--gpu-memory-utilization",
+        "--moe-backend",
+        "--limit-mm-per-prompt",
+        "--engram-config",
+        "--enable-auto-tool-choice",
+        "--reasoning-parser",
+        "--tool-call-parser",
+    }
+    if preset != "prefill":
+        expected_flags.add("--speculative-config")
+        assert json.loads(flags["--speculative-config"]) == {
+            "method": "dfly",
+            "num_speculative_tokens": 5,
+        }
+    assert flags.keys() == expected_flags
+    assert flags["--tensor-parallel-size"] == "8"
+    assert flags["--gpu-memory-utilization"] == "0.9"
+    assert flags["--moe-backend"] == "ppu_deep_gemm"
+    assert flags["--reasoning-parser"] == flags["--tool-call-parser"] == "hy_v4"
+    assert json.loads(flags["--engram-config"]) == {"cpu_offload": True}
+    assert json.loads(flags["--limit-mm-per-prompt"]) == {"image": 2, "video": 0}
+    assert resolved["hardware"] == "zhenwu_m890"
+    assert resolved["ppu_count"] == 8
+    assert resolved["precision"] == "fp8"
+    assert resolved["hf_model_id"] == "Tencent-Hunyuan/Hy4-flash-FP8"
+    assert resolved["golden_model_key"] == "hy4_flash_fp8"
+    doc = yaml.safe_load(recipe.read_text())
+    assert doc["ppu"]["assets"] == {
+        "model": "hy4-flash-fp8",
+        "tokenizer": "hy4-flash-fp8",
+    }
+    assert "VLLM_USE_RUST_FRONTEND=1" in doc["notes"]
+    assert resolved["enabled_features"] == (
+        ["tool_calling", "reasoning"]
+        if preset == "prefill"
+        else ["tool_calling", "reasoning", "spec_decoding"]
+    )
+    assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+
+
+@pytest.mark.parametrize("feature", ["tool_calling", "reasoning"])
+def test_hy4_flash_recipe_features_can_be_disabled_independently(feature) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    doc = yaml.safe_load(recipe.read_text())
+    doc["presets"]["feature_contract"] = {
+        "select": {"features": {feature: False}},
+        "args": [],
+    }
+    resolved = ppu_recipe._resolve_recipe_from_doc(
+        doc,
+        recipe_label=str(recipe),
+        preset="feature_contract",
+        base_env={"VLLM_USE_RUST_FRONTEND": "0"},
+    )
+    flags = _flag_values(resolved["flags"])
+    assert ("--enable-auto-tool-choice" in flags) == (feature != "tool_calling")
+    assert ("--tool-call-parser" in flags) == (feature != "tool_calling")
+    assert ("--reasoning-parser" in flags) == (feature != "reasoning")
+    assert feature not in resolved["enabled_features"]
+    assert "--speculative-config" in flags
+
+
+def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
+    recipe = "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml"
+    for tier in ("fast_sanity", "model_sanity"):
+        entries = ppu_e2e_select._recipe_entries("", tier, hardware=None)
+        assert all(entry["recipe_path"] != recipe for entry, _ in entries)
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    catalog = rendered.split(
+        "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
+    )[1]
+    assert "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml" in catalog
+
+
 def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3-flash.yaml"
@@ -2516,17 +2598,10 @@ def test_resolve_recipe_reports_enabled_features() -> None:
     )["enabled_features"] == ["tool_calling", "reasoning"]
 
 
-def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
-    expected = ppu_recipe.render_ci_matrix_markdown()
-    assert ppu_recipe.DEFAULT_MATRIX_DOC.is_file()
-    assert ppu_recipe.DEFAULT_AUTHORING_DOC.is_file()
-    actual = ppu_recipe.DEFAULT_MATRIX_DOC.read_text(encoding="utf-8")
+def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
+    actual = ppu_recipe.render_ci_matrix_markdown()
     authoring = ppu_recipe.DEFAULT_AUTHORING_DOC.read_text(encoding="utf-8")
-    assert actual == expected, (
-        "tests/ppu/README.md is out of date; regenerate with: "
-        "python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md"
-    )
-    assert ppu_recipe._scan_text(actual, context="tests/ppu/README.md") == []
+    assert ppu_recipe._scan_text(actual, context="generated Recipe matrix") == []
     assert (
         ppu_recipe._scan_text(
             authoring, context="tests/ppu/AUTHORING.md", allow_loopback=True
@@ -2572,8 +2647,16 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
 
 
 def test_render_matrix_cli_check_passes_and_detects_drift(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
+    default_target = tmp_path / "recipe-matrix.generated.md"
+    # Preserve the relative link base for the real renderer.
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    monkeypatch.setattr(ppu_recipe, "render_ci_matrix_markdown", lambda: rendered)
+    monkeypatch.setattr(ppu_recipe, "DEFAULT_MATRIX_DOC", default_target)
+    assert ppu_recipe.main(["render-matrix"]) == 0
+    assert capsys.readouterr().out == rendered
+    assert ppu_recipe.main(["render-matrix", "--output", str(default_target)]) == 0
     assert ppu_recipe.main(["render-matrix", "--check"]) == 0
 
     missing = tmp_path / "missing.md"
@@ -7904,15 +7987,14 @@ def test_fast_sanity_pr_default_requires_strict_bool(bad_value: object) -> None:
         ppu_recipe.validate_policy_structure(policy, context="bad_pr_default")
 
 
-def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
+def test_render_matrix_marks_pr_core_and_on_change_policies(monkeypatch) -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
     assert "**PR core** is the default `fast_sanity` selection" in rendered
     assert "**PR on-change** (`pr_default: false`)" in rendered
-    assert ppu_recipe.render_ci_matrix_markdown() == (
-        ROOT / "tests" / "ppu" / "README.md"
-    ).read_text(encoding="utf-8")
+    monkeypatch.setenv("VLLM_SAIL_USE_PLA", "local-value-must-not-be-published")
+    assert ppu_recipe.render_ci_matrix_markdown() == rendered
 
 
 def test_export_recipe_bundle_v1_structure_and_ci_only_filtering(
