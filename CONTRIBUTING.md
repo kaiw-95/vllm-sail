@@ -116,12 +116,10 @@ GitHub-hosted runners; command handling, validation and reporting run in
 isolated containers on `sail-cluster`.
 
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
-targeting `main` or `master`. The [push workflow](.github/workflows/ut-main.yaml)
-calls it on pushes to either branch. It also supports manual dispatch
-(`workflow_dispatch`). On PRs, it tests the merge ref on
+targeting `main` or `master` and pushes to either branch. It also supports
+manual dispatch (`workflow_dispatch`). On PRs, it tests the merge ref on
 Python 3.12 and gates the PR with a single `CPU UT` check, independently
-of `/ci run`. A [weekly compatibility run](.github/workflows/ut-compat.yaml)
-tests Python 3.10, 3.11 and 3.13 on the default branch outside the PR gate.
+of `/ci run`.
 
 An authorized [`/ci run`](.github/workflows/ppu-pr-ci.yaml) runs the PPU
 hardware lanes and reports `PPU CI`. For PRs targeting `main` or `master`,

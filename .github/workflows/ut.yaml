@@ -3,12 +3,10 @@ name: CPU unit tests
 on:
   pull_request:
     branches: [main, master]
+  push:
+    branches: [main, master]
   workflow_call:
     inputs:
-      python_version:
-        description: Preinstalled Python version for scheduled compatibility checks
-        type: string
-        default: "3.12"
       pr_head_sha:
         description: Exact PR head SHA under test
         type: string
@@ -27,12 +25,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ut-${{ inputs.python_version || '3.12' }}-${{ inputs.pr_head_sha && format('call-{0}', github.run_id) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref) }}
+  group: ut-${{ inputs.pr_head_sha && format('call-{0}', github.run_id) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cpu-unit-tests:
-    name: CPU UT (Python ${{ inputs.python_version || '3.12' }})
+    name: CPU UT (Python 3.12)
     runs-on: sail-cluster
     timeout-minutes: 45
     container:
@@ -41,7 +39,6 @@ jobs:
       run:
         shell: bash
     env:
-      CPU_PYTHON: ${{ inputs.python_version || '3.12' }}
       PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +48,7 @@ jobs:
       - name: Activate preinstalled Python venv
         run: |
           set -euo pipefail
-          venv_bin="/opt/cpu-ut/venv/${CPU_PYTHON}/bin"
+          venv_bin="/opt/cpu-ut/venv/3.12/bin"
           test -x "$venv_bin/python"
           printf '%s\n' "$venv_bin" >> "$GITHUB_PATH"
       - name: Install CPU-only test tooling
@@ -114,9 +111,7 @@ jobs:
           for tool in ("cmake", "c++", "make"):
               subprocess.run([tool, "--version"], check=True)
           subprocess.run(
-              [sys.executable, "-c",
-               "import sys; assert sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))",
-               os.environ["CPU_PYTHON"]],
+              [sys.executable, "-c", "import sys; assert sys.version_info[:2] == (3, 12)"],
               env={"PATH": os.defpath},
               check=True,
           )
@@ -178,7 +173,7 @@ jobs:
           sys.exit(rc)
           PY
       - name: Upload coverage
-        if: github.event_name != 'push' && github.event_name != 'schedule'
+        if: github.event_name != 'push'
         uses: codecov/codecov-action@v5
         with:
           files: coverage.xml
@@ -187,19 +182,11 @@ jobs:
           override_pr: ${{ inputs.pr_number }}
           flags: cpu-ut
           fail_ci_if_error: false
-      - name: Save coverage for the protected branch uploader
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: cpu-coverage
-          path: coverage.xml
-          retention-days: 1
 
   cpu-ut-gate:
     name: CPU UT
     needs: [cpu-unit-tests]
-    if: always() && github.event_name != 'schedule'
+    if: always()
     runs-on: sail-cluster
     timeout-minutes: 5
     container:
