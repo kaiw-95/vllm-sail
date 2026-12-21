@@ -5366,6 +5366,123 @@ def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None
             raise ValidationError("; ".join(findings))
 
 
+_COUNT_MAPS = ("request_count_by_concurrency", "warmup_count_by_concurrency")
+_MODEL_SANITY_FIELDS = {
+    "sanity": {"probe"},
+    "evalscope": {"dataset", "limit", "seed", "eval_batch_size", "generation"},
+    "bench": {"cache_mode", "engine", "input", "concurrencies", *_COUNT_MAPS},
+}
+
+
+def _require_positive_int(value: Any, context: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise ValidationError(f"{context} must be a positive integer")
+
+
+def _validate_sampling(config: dict[str, Any], context: str) -> None:
+    if "max_tokens" in config:
+        _require_positive_int(config["max_tokens"], f"{context}.max_tokens")
+    if "seed" in config and type(config["seed"]) is not int:
+        raise ValidationError(f"{context}.seed must be an integer")
+    if "top_k" in config and (type(config["top_k"]) is not int or config["top_k"] < -1):
+        raise ValidationError(f"{context}.top_k must be an integer >= -1")
+    for key, low, high in (
+        ("temperature", 0, 2),
+        ("top_p", 0, 1),
+        ("min_p", 0, 1),
+        ("presence_penalty", -2, 2),
+        ("frequency_penalty", -2, 2),
+        ("repetition_penalty", 0, math.inf),
+    ):
+        if key not in config:
+            continue
+        value = config[key]
+        if (
+            type(value) not in (int, float)
+            or (isinstance(value, float) and not math.isfinite(value))
+            or not low <= value <= high
+            or (key in {"top_p", "repetition_penalty"} and value == 0)
+        ):
+            raise ValidationError(f"{context}.{key} invalid sampling value {value!r}")
+
+
+def _validate_model_sanity_stage(stage: dict[str, Any], context: str) -> None:
+    if not isinstance(stage["id"], str) or not stage["id"].strip():
+        raise ValidationError(f"{context}.id must be a non-empty string")
+    preset = stage.get("preset")
+    if preset is not None and (not isinstance(preset, str) or not preset.strip()):
+        raise ValidationError(f"{context}.preset must be a non-empty string or null")
+    if stage["kind"] == "sanity":
+        probe = _check_keys(
+            stage.get("probe"),
+            allowed={
+                "prompt",
+                "expected_substring",
+                "max_tokens",
+                "temperature",
+                "seed",
+            },
+            required={"prompt"},
+            context=f"{context}.probe",
+        )
+        for key in ("prompt", "expected_substring"):
+            if key in probe and (
+                not isinstance(probe[key], str) or not probe[key].strip()
+            ):
+                raise ValidationError(
+                    f"{context}.probe.{key} must be a non-empty string"
+                )
+        _validate_sampling(probe, f"{context}.probe")
+    elif stage["kind"] == "evalscope":
+        if type(stage.get("seed")) is not int:
+            raise ValidationError(f"{context}.seed must be an integer")
+        _require_positive_int(
+            stage.get("eval_batch_size"), f"{context}.eval_batch_size"
+        )
+        if stage.get("limit") is not None:
+            _require_positive_int(stage["limit"], f"{context}.limit")
+        generation = stage.get("generation")
+        if not isinstance(generation, dict) or not generation:
+            raise ValidationError(f"{context}.generation must be a non-empty mapping")
+        if not all(isinstance(key, str) for key in generation):
+            raise ValidationError(f"{context}.generation keys must be strings")
+        _validate_sampling(generation, f"{context}.generation")
+    else:
+        if stage.get("engine", "vllm_bench") != "vllm_bench":
+            raise ValidationError(f"{context}.engine must be vllm_bench")
+        workload = _check_keys(
+            stage.get("input"),
+            allowed={"source", "input_length", "output_length", "range_ratio"},
+            required={"input_length", "output_length"},
+            context=f"{context}.input",
+        )
+        if workload.get("source", "client_random") != "client_random":
+            raise ValidationError(f"{context}.input.source must be client_random")
+        for key in ("input_length", "output_length"):
+            _require_positive_int(workload[key], f"{context}.input.{key}")
+        points = stage.get("concurrencies")
+        if not isinstance(points, list) or not points:
+            raise ValidationError(f"{context}.concurrencies must be a non-empty list")
+        for point in points:
+            _require_positive_int(point, f"{context}.concurrencies")
+        if len(set(points)) != len(points):
+            raise ValidationError(f"{context}.concurrencies must be unique")
+        for key in _COUNT_MAPS:
+            counts = stage.get(key)
+            # The runner accepts both YAML integer keys and their string forms.
+            if (
+                not isinstance(counts, dict)
+                or any(type(k) not in (int, str) for k in counts)
+                or len(counts) != len(points)
+                or set(map(str, counts)) != set(map(str, points))
+            ):
+                raise ValidationError(
+                    f"{context}.{key} must match concurrencies exactly"
+                )
+            for point, count in counts.items():
+                _require_positive_int(count, f"{context}.{key}[{point}]")
+
+
 def _validate_stage_cache_rules(
     stage: dict[str, Any],
     *,
@@ -5385,11 +5502,13 @@ def _validate_stage_cache_rules(
                 f"{context}: kind={kind!r} cannot run with --disable-cuda-graph or --enforce-eager"
             )
     elif kind == "bench":
-        if cache == "enabled" and cache_mode not in ALLOWED_CACHE_MODES:
+        if cache == "enabled" and (
+            not isinstance(cache_mode, str) or cache_mode not in ALLOWED_CACHE_MODES
+        ):
             raise ValidationError(
                 f"{context}: bench with cache='enabled' requires cache_mode in {sorted(ALLOWED_CACHE_MODES)}"
             )
-        if cache not in {"enabled", "disabled"}:
+        if cache not in ("enabled", "disabled"):
             raise ValidationError(f"{context}: invalid bench cache={cache!r}")
         bench_input = stage.get("input")
         if isinstance(bench_input, dict) and "range_ratio" in bench_input:
@@ -5397,7 +5516,7 @@ def _validate_stage_cache_rules(
             if (
                 isinstance(ratio, bool)
                 or not isinstance(ratio, int | float)
-                or not (0.0 <= float(ratio) < 1.0)
+                or not (0.0 <= ratio < 1.0)
             ):
                 raise ValidationError(
                     f"{context}: input.range_ratio must be in [0.0, 1.0), got {ratio!r}"
@@ -5673,6 +5792,17 @@ def validate_policy_structure(
                     base_env={},
                 )
         if "model_sanity" in tiers:
+            if "accuracy_gate" in policy:
+                gate = policy["accuracy_gate"]
+                if not isinstance(gate, dict) or gate.get("method") != "golden_band":
+                    raise ValidationError(
+                        f"{context}.accuracy_gate.method must be golden_band"
+                    )
+                band = gate.get("golden_band_abs")
+                if type(band) not in (int, float) or not 0 <= band <= 1:
+                    raise ValidationError(
+                        f"{context}.accuracy_gate.golden_band_abs must be a number in [0, 1]"
+                    )
             ms = _check_keys(
                 tiers["model_sanity"],
                 allowed={"stages"},
@@ -5685,39 +5815,28 @@ def validate_policy_structure(
                 )
             seen_kinds: set[str] = set()
             for idx, stage in enumerate(ms["stages"]):
-                _check_keys(
-                    stage,
-                    allowed={
-                        "id",
-                        "kind",
-                        "cache",
-                        "cache_mode",
-                        "preset",
-                        "dataset",
-                        "limit",
-                        "seed",
-                        "eval_batch_size",
-                        "generation",
-                        "probe",
-                        "engine",
-                        "input",
-                        "concurrencies",
-                        "request_count_by_concurrency",
-                        "warmup_count_by_concurrency",
-                    },
-                    required={"id", "kind", "cache"},
-                    context=f"{context}.tiers.model_sanity.stages[{idx}]",
-                )
-                stage_kind = stage["kind"]
-                if stage_kind not in {"sanity", "evalscope", "bench"}:
+                stage_context = f"{context}.tiers.model_sanity.stages[{idx}]"
+                stage_kind = stage.get("kind") if isinstance(stage, dict) else None
+                if (
+                    not isinstance(stage_kind, str)
+                    or stage_kind not in _MODEL_SANITY_FIELDS
+                ):
                     raise ValidationError(
-                        f"{context}.tiers.model_sanity.stages[{idx}]: invalid kind {stage_kind!r}"
+                        f"{stage_context}: invalid kind {stage_kind!r}"
                     )
                 if stage_kind in seen_kinds:
                     raise ValidationError(
                         f"{context}.tiers.model_sanity: duplicate stage kind {stage_kind!r}"
                     )
                 seen_kinds.add(stage_kind)
+                _check_keys(
+                    stage,
+                    allowed={"id", "kind", "cache", "preset"}
+                    | _MODEL_SANITY_FIELDS[stage_kind],
+                    required={"id", "kind", "cache"},
+                    context=stage_context,
+                )
+                _validate_model_sanity_stage(stage, stage_context)
                 flags: list[str] = []
                 if recipe_path is not None:
                     resolved = resolve_recipe(
@@ -5733,17 +5852,17 @@ def validate_policy_structure(
                 _validate_stage_cache_rules(
                     stage,
                     resolved_flags=flags,
-                    context=f"{context}.tiers.model_sanity.stages[{idx}]",
+                    context=stage_context,
                 )
                 if stage.get("cache") != "enabled":
                     raise ValidationError(
-                        f"{context}.tiers.model_sanity.stages[{idx}]: requires cache='enabled' for shared model_sanity server"
+                        f"{stage_context}: requires cache='enabled' for shared model_sanity server"
                     )
-                dataset_ref = stage.get("dataset")
-                if dataset_ref is not None:
+                if stage_kind == "evalscope":
+                    dataset_ref = stage.get("dataset")
                     if not isinstance(dataset_ref, str) or "@" not in dataset_ref:
                         raise ValidationError(
-                            f"{context}.tiers.model_sanity.stages[{idx}].dataset must be <id>@<version>"
+                            f"{stage_context}.dataset must be <id>@<version>"
                         )
                     ds_id, ds_ver = dataset_ref.split("@", 1)
                     ds_path = (
@@ -5766,7 +5885,7 @@ def validate_policy_structure(
                         raise ValidationError(
                             f"{context}: dataset {dataset_ref} version mismatch in {ds_path}"
                         )
-            missing_kinds = sorted({"sanity", "evalscope", "bench"} - seen_kinds)
+            missing_kinds = sorted(_MODEL_SANITY_FIELDS.keys() - seen_kinds)
             if missing_kinds:
                 raise ValidationError(
                     f"{context}.tiers.model_sanity: missing required stage kind(s): {', '.join(missing_kinds)}"
@@ -6136,6 +6255,55 @@ def scan_stray_serving_recipes(repo_root: Path | None = None) -> list[Path]:
     return []
 
 
+def _accuracy_gate():
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return importlib.import_module("tests.e2e.models._accuracy_gate")
+
+
+def _accuracy_golden_path(model_key: str, hardware: str) -> Path:
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[hardware]
+    filename = _accuracy_gate().golden_filename(model_key, chip)
+    return REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / filename
+
+
+def _validate_policy_golden(policy: dict[str, Any], path: Path) -> None:
+    if "model_sanity" not in policy.get("tiers", {}) or "recipe" not in policy:
+        return
+    recipe = _load_yaml(REPO_ROOT / policy["recipe"])
+    variant = recipe["variants"][policy.get("variant", "default")]
+    identity = _effective_variant_identity(recipe["ppu"], recipe["model"], variant)
+    golden_path = _accuracy_golden_path(
+        identity["golden_model_key"], policy["hardware"]
+    )
+    if not golden_path.is_file():
+        # The runner can collect a pending-review candidate on the first run.
+        return
+    accuracy = _accuracy_gate()
+    try:
+        golden = accuracy.read_golden(golden_path)
+    except (OSError, ValueError) as exc:
+        raise ValidationError(f"{path}: cannot read {golden_path}: {exc}") from exc
+    if not isinstance(golden, dict):
+        raise ValidationError(f"{path}: expected a mapping in {golden_path.name}")
+    # Match golden_score_bounds for older records that omit tolerance fields.
+    tolerance = golden.get("tolerance", {})
+    if not isinstance(tolerance, dict):
+        raise ValidationError(f"{path}: invalid tolerance in {golden_path.name}")
+    expected = tolerance.get("abs", accuracy.DEFAULT_TOLERANCE["abs"])
+    band = policy.get("accuracy_gate", {}).get("golden_band_abs")
+    if (
+        tolerance.get("mode", "band") != "band"
+        or type(expected) not in (int, float)
+        or expected != band
+    ):
+        raise ValidationError(
+            f"{path}: accuracy_gate.golden_band_abs={band!r} must match "
+            f"{golden_path.name} tolerance (mode={tolerance.get('mode', 'band')!r}, abs={expected!r})"
+        )
+
+
 def validate_paths(
     paths: list[Path],
     *,
@@ -6178,6 +6346,7 @@ def validate_paths(
             validate_dataset_structure(doc, context=str(path))
         elif schema == POLICY_SCHEMA:
             validate_policy_structure(doc, context=str(path), base_dir=REPO_ROOT)
+            _validate_policy_golden(doc, path)
         else:
             raise ValidationError(f"{path}: unsupported schema_version {schema!r}")
         validated.append(str(path))
@@ -6396,13 +6565,9 @@ def model_sanity_has_accuracy_golden(
     ):
         return False
 
-    repo_root = str(REPO_ROOT)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
-    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
-    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
-    return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
+    return _accuracy_golden_path(
+        resolved["golden_model_key"], resolved["hardware"]
+    ).is_file()
 
 
 def _render_ci_coverage_summary(

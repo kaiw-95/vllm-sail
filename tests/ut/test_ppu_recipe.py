@@ -1661,6 +1661,120 @@ def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("sanity", "probe", None),
+        ("sanity", "probe.prompt", " "),
+        ("sanity", "probe.expected_substring", 42),
+        ("sanity", "probe.max_tokens", False),
+        ("sanity", "probe.temperature", -0.1),
+        ("sanity", "probe.seed", "42"),
+        ("evalscope", "dataset", None),
+        ("evalscope", "seed", True),
+        ("evalscope", "limit", 0),
+        ("evalscope", "eval_batch_size", 0),
+        ("evalscope", "eval_batch_size", True),
+        ("evalscope", "generation", []),
+        ("evalscope", "generation.max_tokens", 1.5),
+        ("evalscope", "generation.temperature", float("nan")),
+        ("evalscope", "generation.top_p", 0),
+        ("evalscope", "generation.top_k", "20"),
+        ("evalscope", "generation.min_p", 1.1),
+        ("evalscope", "generation.presence_penalty", 3),
+        ("evalscope", "generation.repetition_penalty", 0),
+        ("bench", "input.input_length", 0),
+        ("bench", "input.output_length", "512"),
+        ("bench", "input.source", "unknown"),
+        ("bench", "engine", "unknown"),
+        ("bench", "concurrencies", []),
+        ("bench", "concurrencies", [1, 1]),
+        ("bench", "concurrencies", [True, 16]),
+        ("bench", "request_count_by_concurrency", {1: 8}),
+        ("bench", "request_count_by_concurrency", {1: 8, 16: 32, "16": 1}),
+        ("bench", "request_count_by_concurrency", {1: False, 16: 32}),
+        ("bench", "warmup_count_by_concurrency", {True: 2, 16: 8}),
+        ("bench", "warmup_count_by_concurrency", {1: 2, 16: 0}),
+        ("bench", "warmup_count_by_concurrency", {1: 2, 16: 8, 32: 8}),
+    ],
+)
+def test_model_sanity_invalid_stage_parameter(kind, field, value):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    target = next(stage for stage in stages if stage["kind"] == kind)
+    *parents, key = field.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[key] = value
+    with pytest.raises(ppu_recipe.ValidationError, match=key):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+def test_model_sanity_requires_eval_batch_size(tmp_path):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    _check_invalid_mutation(
+        policy,
+        tmp_path / "missing-batch.yaml",
+        lambda d: d["tiers"]["model_sanity"]["stages"][1].pop("eval_batch_size"),
+        "eval_batch_size",
+    )
+
+
+def test_model_sanity_runner_defaults_and_string_count_keys():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    sanity, evaluation, bench = policy["tiers"]["model_sanity"]["stages"]
+    sanity["probe"] = {"prompt": "Hello"}
+    evaluation.pop("limit")
+    bench["input"].pop("range_ratio")
+    bench["request_count_by_concurrency"] = {"1": 8, "16": 32}
+    bench["warmup_count_by_concurrency"] = {1: 2, "16": 8}
+    ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+def test_model_sanity_golden_band_matches_formal_golden(tmp_path, monkeypatch):
+    recipe, path = _write_recipe_repo(tmp_path, monkeypatch)
+    policy = ppu_recipe._load_yaml(path)
+    policy["accuracy_gate"]["golden_band_abs"] = 0.88
+    _write_yaml(path, policy)
+    # A first run can still collect a candidate without a committed golden.
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    key = ppu_recipe.resolve_recipe(recipe)["golden_model_key"]
+    golden = tmp_path / GOLDENS.relative_to(ROOT) / f"accuracy_{key}_890p.json"
+    golden.parent.mkdir(parents=True)
+    shutil.copyfile(GOLDENS / golden.name, golden)
+    ppu_recipe.validate_policy_structure(
+        policy, context="test policy", base_dir=tmp_path
+    )
+    with pytest.raises(ppu_recipe.ValidationError, match="golden_band_abs"):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+    record = json.loads(golden.read_text())
+    record["tolerance"]["abs"] = 0.88
+    golden.write_text(json.dumps(record))
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    record["tolerance"]["mode"] = "lower_bound"
+    golden.write_text(json.dumps(record))
+    with pytest.raises(ppu_recipe.ValidationError, match="tolerance"):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+    # Older records inherit the runner's default band.
+    record.pop("tolerance")
+    golden.write_text(json.dumps(record))
+    shutil.copyfile(POLICY_DIR / "models/glm-5.3.yaml", path)
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+
+@pytest.mark.parametrize("band", [True, -0.01, float("inf"), "0.02", 0.88])
+def test_model_sanity_checks_variant_and_board_golden(tmp_path, band):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/qwen3.8-flash-next-810e.yaml")
+    _check_invalid_mutation(
+        policy,
+        tmp_path / "bad-band.yaml",
+        lambda d: d["accuracy_gate"].update(golden_band_abs=band),
+        "golden_band_abs",
+    )
+
+
 def test_validate_flags_with_parser_rejects_bad_flag_and_type() -> None:
     parser = _sample_vllm_parser()
     with pytest.raises(ppu_recipe.ValidationError, match="unknown vLLM serve flag"):
