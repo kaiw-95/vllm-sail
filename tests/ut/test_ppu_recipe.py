@@ -284,6 +284,38 @@ def _flag_values(args):
     return {name: value for name, value, _ in ppu_recipe._parse_flag_entries(args)}
 
 
+def _nightly_launch(base_slug, slug, preset, devices, hardware="zhenwu_m890"):
+    rows = ppu_e2e_select.build_recipe_matrix(
+        f"{base_slug},{slug}", "model_sanity", hardware=hardware
+    )["include"]
+    base, case = rows
+    assert [base["key"], case["key"]] == [base_slug, slug]
+    assert case["preset"] == preset
+    assert case["ppu_count"] == devices
+    for key in ("recipe_path", "variant", "model_id", "golden_model_key"):
+        assert case[key] == base[key]
+
+    def launch(row):
+        path = ROOT / row["policy_path"]
+        resolved = ppu_recipe.resolve_recipe(
+            ROOT / row["recipe_path"], policy_path=path, tier="model_sanity"
+        )
+        assert resolved["config_digest"] == row["config_digest"]
+        assert not resolved["dummy_weights"]
+        policy = yaml.safe_load(path.read_text())
+        stages = policy["tiers"]["model_sanity"]["stages"]
+        for stage in stages:
+            assert stage.pop("preset", None) == row.get("preset")
+        return _flag_values(resolved["argv"][3:]), stages, policy["accuracy_gate"]
+
+    original, stages, gate = launch(base)
+    flags, other_stages, other_gate = launch(case)
+    assert (other_stages, other_gate) == (stages, gate)
+    assert flags.get("--revision") == original.get("--revision")
+    assert flags != original
+    return flags
+
+
 def _assert_default_model_flags(recipe, resolved):
     # Default TP recipes concatenate base, variant and enabled feature args;
     # prefix caching is supplied by the policy, not by the recipe.
@@ -1006,6 +1038,27 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         kv = json.loads(flags["--kv-transfer-config"])
         assert kv["kv_connector"] == "MooncakeConnector"
         assert kv["kv_role"] == ("kv_producer" if role == "prefill" else "kv_consumer")
+
+
+@pytest.mark.parametrize(
+    "base, suffix, preset, tokens",
+    [
+        ("minimax-m3", "-dp-ep", "dp_ep_low_latency", 0),
+        ("deepseek-v4.1-flash", "-decode", "decode", 5),
+        ("minimax-m3.1-flash", "-decode", "decode", 7),
+    ],
+)
+def test_m890_nightly_dp_ep(base, suffix, preset, tokens):
+    flags = _nightly_launch(base, base + suffix, preset, 8)
+    assert flags["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in flags
+    assert flags["--all2all-backend"] == "deepep_low_latency"
+    if tokens:
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["method"] == "dspark"
+        assert spec["num_speculative_tokens"] == tokens
+    else:
+        assert "--speculative-config" not in flags
 
 
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
@@ -8191,7 +8244,28 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 
     matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
-    assert len(matrix) == 13
+    # Pin existing coverage and require every declared Nightly path exactly once.
+    declared = set()
+    for path in (POLICY_DIR / "models").glob("*.yaml"):
+        policy = yaml.safe_load(path.read_text())
+        if policy["hardware"] == "zhenwu_m890" and "model_sanity" in policy["tiers"]:
+            declared.add(path.stem)
+    assert {
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-dp-ep",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3-mxfp4",
+        "minimax-m3.1-flash",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-dp8-ep",
+        "step-5-preview",
+    } <= declared
+    assert sorted(item["key"] for item in matrix) == sorted(declared)
     for item in matrix:
         policy_path = ROOT / item["policy_path"]
         recipe_path = ROOT / item["recipe_path"]
