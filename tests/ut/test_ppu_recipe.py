@@ -1973,14 +1973,15 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         assert accuracy_gate.check_generation_config(
             golden, evaluation["generation"]
         ) == (True, None)
-        assert golden["dataset"]["num_expected"] == 1319
-        # The recorded Flash run predates FP8 KV and the DeepSeek parsers.
-        # Preserve its measured serving metadata when the launch flags change.
+        dataset = ppu_recipe_runner._resolve_dataset_spec(evaluation["dataset"])
+        assert dataset["id"] == "gsm8k" and dataset["num_expected"] == 1319
+        for key in ("subset_list", "few_shot_num", "few_shot_random", "num_expected"):
+            assert golden["dataset"][key] == dataset[key]
+        # The golden records the original launch. Check the current schedule separately.
+        assert row["ppu_count"] == resolved["ppu_count"]
+        assert row["config_digest"] == resolved["config_digest"]
         if row["key"] == "deepseek-v4-flash-810e":
             assert row["preset"] == "prefill"
-            assert row["ppu_count"] == golden["serving"]["ppu_count"] == 8
-        else:
-            assert golden["serving"]["config_digest"] == row["config_digest"]
         if row["key"] == "step-5-preview-810e":
             assert row["preset"] == "prefill"
             flags = _flag_values(resolved["flags"])

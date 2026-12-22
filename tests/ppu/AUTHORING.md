@@ -237,9 +237,10 @@ CI runners. Promotion follows three tiers:
 
 ### Model Sanity policy and golden
 
-Use one stage of each kind with `cache: enabled` and the same preset on the
-shared server, or omit the preset on all three. The policy filename stem is
-the CI slug. The runner looks up stages by `kind`.
+Within one policy, use one stage of each kind with `cache: enabled` for prefix
+caching. All three stages share a server, so select the same preset or omit
+it on all three. The policy filename stem is the CI slug. The runner looks
+up stages by `kind`.
 
 - `sanity` sends `probe.prompt`. Specify `expected_substring` to check the
   answer, and optional `seed`, `temperature` and `max_tokens` for generation.
@@ -253,10 +254,15 @@ the CI slug. The runner looks up stages by `kind`.
   `request_count_by_concurrency` need one positive count per point. The
   optional `input.range_ratio` defaults to zero and must be in `[0, 1)`.
 
-Independent layouts of the same weights on the same board can share a
-`golden_model_key`. Keep the dataset version, sample selection, seed, batch
-size, generation settings and accuracy gate identical. Use separate goldens
-for different boards. With a formal golden, `accuracy_gate.method` is
+Policies sharing a `golden_model_key` on one board family must use the same
+main model checkpoint, GSM8K dataset version, sample selection, evaluation
+seed, batch size, generation settings and accuracy gate. Device count,
+parallelism, MTP or other speculative decoding, KV cache settings and graph
+capture settings can vary across valid deployments. The golden's `serving`
+block records the original run. Use separate goldens for different board
+families.
+
+With a formal golden, `accuracy_gate.method` is
 `golden_band` and `golden_band_abs` must match the golden's absolute band
 in `tolerance.abs`. Without one, a qualifying full run can emit a
 pending-review candidate. Accuracy stays failing until review and promotion.
