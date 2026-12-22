@@ -12,54 +12,18 @@ import yaml
 
 from scripts.ci import ppu_recipe as recipe
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
+from tests.e2e.models import _accuracy_gate as gate
 
 TP = "--tensor-parallel-size"
 DP = "--data-parallel-size"
 PP = "--pipeline-parallel-size"
 EP = "--enable-expert-parallel"
-ALL2ALL = "--all2all-backend"
 
-# Deployment coverage on M890. Pin just the reviewed differences (TP -> DP),
-# including side effects of the latency presets. None means absent.
-TP4_TO_DP8 = {
-    TP: (4, 1),
-    DP: (1, 8),
-    EP: (False, True),
-    ALL2ALL: (None, "deepep_low_latency"),
-    "ppu_count": (4, 8),
-    "HGGC_EMBEDDED_COPY_THRESHOLD": (None, "0x10000"),
-}
-DEPLOYMENTS = {
-    ("deepseek-v4-flash", "deepseek-v4-flash-dp-ep"): {
-        **TP4_TO_DP8,
-        "--seed": ("0", None),
-        "--speculative-config": (
-            None,
-            {
-                "method": "dspark",
-                "draft_sample_method": "probabilistic",
-                "num_speculative_tokens": 5,
-            },
-        ),
-        "--compilation-config": (
-            None,
-            {"cudagraph_mode": "FULL_DECODE_ONLY", "custom_ops": ["all"]},
-        ),
-        "--max-model-len": (None, "-1"),  # auto
-        "--max-num-batched-tokens": (None, "1024"),
-        "--max-num-seqs": (None, "128"),
-        "--distributed-timeout-seconds": (None, "3600"),
-        "--cpu-distributed-timeout-seconds": (None, "3600"),
-        "VLLM_ENGINE_READY_TIMEOUT_S": (None, "60000"),
-    },
-    ("qwen3.8-flash-next", "qwen3.8-flash-next-dp8-ep"): {
-        **TP4_TO_DP8,
-        "devices_per_node": (4, 8),
-        "--gpu-memory-utilization": ("0.95", "0.9"),
-        "--max-num-seqs": ("256", None),
-        "--engram-config": (None, {"cpu_offload": True, "embedding_across_dp": True}),
-        "VLLM_PLE_CPU_OFFLOAD": (None, "1"),
-    },
+# Guard against a policy disappearing from selection or switching groups.
+# New pairs are discovered automatically, with no deployment allowlist.
+NIGHTLY_PAIRS = {
+    ("deepseek-v4-flash", "deepseek-v4-flash-dp-ep"),
+    ("qwen3.8-flash-next", "qwen3.8-flash-next-dp8-ep"),
 }
 
 
@@ -100,6 +64,56 @@ def _serving(resolved, scheduled):
     }
 
 
+def _gsm8k(policy, root):
+    """Match the inputs passed to EvalScope in run_model_sanity."""
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    stage = next(s for s in stages if s["kind"] == "evalscope")
+    dataset, version = stage["dataset"].split("@", 1)
+    path = root / "tests/ppu/policy/datasets" / f"{dataset}.yaml"
+    spec = yaml.safe_load(path.read_text())
+    assert spec["id"] == dataset == gate.BENCHMARK_GSM8K
+    assert str(spec["version"]) == version
+    assert spec["scoring"] == "evalscope-default"
+    assert type(stage["seed"]) is int
+    assert type(stage["eval_batch_size"]) is int and stage["eval_batch_size"] > 0
+    return {
+        "dataset": stage["dataset"],
+        "dataset_asset": spec["dataset_asset"],
+        "subset_list": spec["subset_list"],
+        "few_shot_num": spec["few_shot_num"],
+        "few_shot_random": spec["few_shot_random"],
+        "filters": spec["filters"],
+        "num_expected": spec["num_expected"],
+        "limit": stage.get("limit"),
+        "seed": stage["seed"],
+        "eval_batch_size": stage["eval_batch_size"],
+        "generation": stage["generation"],
+        "accuracy_gate": policy["accuracy_gate"],
+    }
+
+
+def _check_golden(resolved, evaluation):
+    """Bind even shared dataset changes to the board's accuracy reference."""
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    key = resolved["golden_model_key"]
+    path = (
+        recipe.REPO_ROOT / "tests/e2e/models/_golden" / gate.golden_filename(key, chip)
+    )
+    golden = gate.read_golden(path)
+    assert golden["model"] == key
+    assert gate.check_golden_identity(
+        golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
+    ) == (True, None)
+    ok, reason = gate.check_generation_config(golden, evaluation["generation"])
+    assert ok, reason
+    for field in ("subset_list", "few_shot_num", "few_shot_random", "num_expected"):
+        assert evaluation[field] == golden["dataset"][field], field
+    accuracy = evaluation["accuracy_gate"]
+    assert accuracy["method"] == "golden_band"
+    assert accuracy["golden_band_abs"] == golden["tolerance"]["abs"]
+    assert golden["tolerance"]["mode"] == "band"
+
+
 def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
     policy = yaml.safe_load(policy_path.read_text())
     resolved = recipe.resolve_recipe(
@@ -111,37 +125,29 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
     )
     evaluation = None
     if tier == "model_sanity":
-        # Presets select the shared server. Keep every other field of every stage.
-        evaluation = policy["tiers"][tier]
-        for stage in evaluation["stages"]:
-            stage.pop("preset", None)
-        evaluation["accuracy_gate"] = policy.get("accuracy_gate")
+        assert not resolved["dummy_weights"]
+        evaluation = _gsm8k(policy, root)
     return resolved, _serving(resolved, scheduled), evaluation
 
 
 def _same_group(a, b):
     if any(a[k] != b[k] for k in ("model_id", "hardware", "precision")):
         return False
-    # Distinct weight variants can have independent goldens. Variant aliases
-    # sharing the checkpoint must still participate in the comparison.
-    return not (
-        a["variant"] != b["variant"]
-        and a["hf_model_id"] != b["hf_model_id"]
-        and a["golden_model_key"] != b["golden_model_key"]
+    # A changed checkpoint cannot split a variant or golden group. Include
+    # aliases that share weights even if their variant names differ.
+    return any(
+        a[key] == b[key] for key in ("variant", "golden_model_key", "hf_model_id")
     )
 
 
-def _compare(pair, left, right, *, deployment=None, axes=None):
+def _compare(pair, left, right):
     a, before, evaluation = left
     b, after, other_evaluation = right
-    for key in (
-        "hf_model_id",
-        "resolved_model",
-        "golden_model_key",
-        "draft_hf_model_id",
-    ):
-        assert a.get(key) == b.get(key), f"{pair} mismatched {key}"
-    assert evaluation == other_evaluation, f"{pair} evaluation drift"
+    for key in ("hf_model_id", "resolved_model", "golden_model_key"):
+        assert a[key] == b[key], f"{pair} mismatched {key}"
+    assert before.get("--revision") == after.get("--revision"), f"{pair} revision"
+    assert evaluation == other_evaluation, f"{pair} GSM8K drift"
+    # Any distinct launch is valid. Report serving differences for review.
     delta = {
         key: (before.get(key), after.get(key))
         for key in before.keys() | after.keys()
@@ -149,16 +155,7 @@ def _compare(pair, left, right, *, deployment=None, axes=None):
     }
     report = f"{a['tier']} {pair[0]} -> {pair[1]}\n{pformat(delta)}"
     assert delta.keys() - {"devices_per_node"}, f"duplicate launch: {report}"
-    if deployment is not None:
-        print(report)
-        assert delta == deployment, report
-    elif axes is not None:
-        # A controlled comparison keeps the same device budget and workload.
-        assert axes <= {TP, DP, PP, EP, ALL2ALL, "--data-parallel-size-local"}
-        assert axes & {TP, DP, PP, EP}
-        assert delta.keys() == axes, report
-    elif a["tier"] == "model_sanity":
-        pytest.fail(f"Declare deployment differences or controlled axes for {report}")
+    print(report)
 
 
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])
@@ -179,148 +176,156 @@ def test_selected_parallel_policies(tier, monkeypatch):
         if not _same_group(left[0], right[0]):
             continue
         seen.add(pair)
-        # Fast-only policies also cover independent feature paths. Check their
-        # identity and uniqueness without imposing a common benchmark contract.
-        _compare(pair, left, right, deployment=DEPLOYMENTS.get(pair))
-    assert DEPLOYMENTS.keys() <= seen, "expected deployment pair missing or split"
+        _compare(pair, left, right)
+    if tier == "model_sanity":
+        assert NIGHTLY_PAIRS <= seen, "expected evaluation pair missing or split"
+        for resolved, _, evaluation in cases.values():
+            _check_golden(resolved, evaluation)
 
 
-CONTROL_AXES = {TP, DP, EP, ALL2ALL}
-
-
-def _controls(tmp_path, *, args=(), env=None, parallel=None, scheduled=4):
-    """Resolve two tiny policies through the same path as the selected rows."""
-    alternate = [
-        "--max-model-len=16K",
-        '--compilation-config={"custom_ops":["all"],"mode":0}',
-    ]
-    if parallel is None:
-        parallel = [TP, "1", DP, "4", EP, ALL2ALL, "deepep_low_latency"]
-    alternate.extend(parallel)
+def _example(tmp_path, *, args=(), scheduled=4, checkpoint="Example/Model"):
+    """Resolve two independent launches, sharing a real GSM8K policy by default."""
+    policy_root = recipe.DEFAULT_POLICY_ROOT
+    base = policy_root / "models/deepseek-v4-flash.yaml"
+    policy = yaml.safe_load(base.read_text())
+    datasets = tmp_path / "tests/ppu/policy/datasets"
+    datasets.mkdir(parents=True, exist_ok=True)
+    dataset = (policy_root / "datasets/gsm8k.yaml").read_text()
+    (datasets / "gsm8k.yaml").write_text(dataset)
     doc = {
         "schema_version": recipe.SERVING_SCHEMA,
         "ppu": {
             "framework": "vllm",
             "visibility": "public",
             "assets": {"model": "example", "tokenizer": "example"},
-            "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 4},
+            "hf_model_id": checkpoint,
+            "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 8},
         },
-        "model": {
-            "model_id": "Example/Model",
-            "base_args": [
-                TP,
-                "4",
-                "--compilation-config",
-                '{"mode": 0, "custom_ops": ["all"]}',
-                "--max-model-len",
-                "16384",
-            ],
-        },
+        "model": {"model_id": policy["model_id"], "base_args": [TP, "4"]},
         "variants": {"default": {"precision": "bf16"}},
-        "presets": {"decode": {"args": [*alternate, *args], "env": env or {}}},
+        "presets": {"decode": {"args": list(args)}},
     }
+    policy["recipe"] = "recipe.yaml"
     (tmp_path / "recipe.yaml").write_text(yaml.safe_dump(doc))
     cases = []
     for preset in (None, "decode"):
-        stages = [
-            {"kind": "sanity", "probe": {"max_tokens": 16}},
-            {"kind": "evalscope", "generation": {"top_p": 0.95}},
-            {"kind": "bench", "cache_mode": "sanity_throughput_guard"},
-        ]
-        for stage in stages:
-            stage.update(id=stage["kind"], cache="enabled")
-            if preset:
+        if preset:
+            for stage in policy["tiers"]["model_sanity"]["stages"]:
                 stage["preset"] = preset
-        policy = {
-            "schema_version": recipe.POLICY_SCHEMA,
-            "recipe": "recipe.yaml",
-            "model_id": doc["model"]["model_id"],
-            "hardware": "zhenwu_m890",
-            "tiers": {"model_sanity": {"stages": stages}},
-        }
         path = tmp_path / f"{preset or 'base'}.yaml"
         path.write_text(yaml.safe_dump(policy))
         cases.append(_case(path, "model_sanity", scheduled if preset else 4, tmp_path))
     return cases
 
 
-def test_controlled_parallel_change(tmp_path):
-    cases = _controls(tmp_path)
-    _compare(("base", "decode"), *cases, axes=CONTROL_AXES)
-    with pytest.raises(AssertionError, match="all2all-backend"):
-        _compare(("base", "decode"), *cases, axes=CONTROL_AXES - {ALL2ALL})
-    pipeline = _controls(tmp_path, parallel=[TP, "2", PP, "2"])
-    _compare(("base", "decode"), *pipeline, axes={TP, PP})
-
-
 @pytest.mark.parametrize(
-    "flag,value",
+    "args,scheduled",
     [
-        ("--speculative-config", '{"method":"mtp","num_speculative_tokens":2}'),
-        ("--compilation-config", '{"mode":1,"custom_ops":["all"]}'),
-        ("--kv-cache-dtype", "fp8"),
-        ("--engram-config", '{"cpu_offload":true}'),
-        ("--max-model-len", "32K"),
-        ("--max-num-batched-tokens", "1024"),
-        ("--max-num-seqs", "128"),
+        ([TP, "8"], 8),
+        (["--speculative-config", '{"method":"mtp","num_speculative_tokens":2}'], 4),
+        (["--kv-cache-dtype", "fp8"], 4),
+        (["--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}'], 4),
     ],
+    ids=["device-count", "mtp", "kv-cache", "graph"],
 )
-def test_controlled_serving_drift(tmp_path, flag, value):
-    cases = _controls(tmp_path, args=[flag, value])
-    with pytest.raises(AssertionError, match=flag):
-        _compare(("base", "decode"), *cases, axes=CONTROL_AXES)
-
-
-def test_controlled_env_drift(tmp_path):
-    cases = _controls(tmp_path, env={"VLLM_PLE_CPU_OFFLOAD": "1"})
-    with pytest.raises(AssertionError, match="VLLM_PLE_CPU_OFFLOAD"):
-        _compare(("base", "decode"), *cases, axes=CONTROL_AXES)
+def test_deployment_can_vary(tmp_path, args, scheduled):
+    cases = _example(tmp_path, args=args, scheduled=scheduled)
+    _compare(("base", "decode"), *cases)
 
 
 def test_duplicate_despite_preset_and_equivalent_spelling(tmp_path):
-    cases = _controls(tmp_path, parallel=["--disable-expert-parallel", DP, "1"])
+    cases = _example(tmp_path, args=["--disable-expert-parallel", DP, "1", f"{TP}=4"])
     with pytest.raises(AssertionError, match="duplicate launch"):
         _compare(("base", "decode"), *cases)
 
 
 def test_parallelism_must_fit_schedule_and_topology(tmp_path):
     with pytest.raises(AssertionError, match="ppu_count"):
-        _controls(tmp_path, scheduled=2)
+        _example(tmp_path, scheduled=2)
     with pytest.raises(recipe.ValidationError, match="topology capacity"):
-        _controls(tmp_path, parallel=[TP, "2", PP, "4"], scheduled=8)
+        _example(tmp_path, args=[TP, "4", PP, "4"], scheduled=16)
 
 
-@pytest.mark.parametrize("field", ["hf_model_id", "golden_model_key"])
-def test_identity_drift_does_not_split_group(tmp_path, field):
-    left, _ = _controls(tmp_path)
-    path = tmp_path / "recipe.yaml"
-    doc = yaml.safe_load(path.read_text())
-    doc["ppu"][field] = "Example/Other" if field == "hf_model_id" else "other"
-    path.write_text(yaml.safe_dump(doc))
-    right = _case(tmp_path / "decode.yaml", "model_sanity", 4, tmp_path)
+def test_checkpoint_drift_does_not_split_group(tmp_path):
+    left, _ = _example(tmp_path)
+    _, right = _example(
+        tmp_path, args=[TP, "8"], scheduled=8, checkpoint="Example/Other"
+    )
     assert _same_group(left[0], right[0])
-    with pytest.raises(AssertionError, match=field):
-        _compare(("base", "decode"), left, right, axes=CONTROL_AXES)
+    with pytest.raises(AssertionError, match="hf_model_id"):
+        _compare(("base", "decode"), left, right)
+
+
+def test_probe_bench_and_server_seed_are_independent(tmp_path):
+    left, _ = _example(tmp_path, args=["--seed", "7"])
+    path = tmp_path / "decode.yaml"
+    policy = yaml.safe_load(path.read_text())
+    for stage in policy["tiers"]["model_sanity"]["stages"]:
+        if stage["kind"] == "sanity":
+            stage["probe"]["seed"] = 7
+        elif stage["kind"] == "bench":
+            stage["concurrencies"] = [1]
+    path.write_text(yaml.safe_dump(policy))
+    _compare(("base", "decode"), left, _case(path, "model_sanity", 4, tmp_path))
+
+
+def test_shared_few_shot_change_still_conflicts_with_golden():
+    path = recipe.DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
+    policy = yaml.safe_load(path.read_text())
+    resolved = recipe.resolve_recipe(
+        recipe.REPO_ROOT / policy["recipe"],
+        policy_path=path,
+        tier="model_sanity",
+        base_env={},
+    )
+    evaluation = _gsm8k(policy, recipe.REPO_ROOT)
+    evaluation["few_shot_num"] += 1
+    with pytest.raises(AssertionError, match="few_shot_num"):
+        _check_golden(resolved, evaluation)
+
+
+def test_revision_is_part_of_main_weights(tmp_path):
+    cases = _example(tmp_path, args=["--revision", "other"])
+    with pytest.raises(AssertionError, match="revision"):
+        _compare(("base", "decode"), *cases)
 
 
 @pytest.mark.parametrize(
-    "stage,change",
+    "section,change",
     [
-        (0, {"probe": {"max_tokens": 32}}),
-        (1, {"generation": {"top_p": 0.9}}),
-        (1, {"seed": 43, "eval_batch_size": 64}),
-        (2, {"request_count_by_concurrency": {1: 8}}),
+        ("dataset", {"version": "next"}),
+        ("dataset", {"few_shot_num": 2}),
+        ("dataset", {"few_shot_random": True}),
+        ("dataset", {"filters": {}}),
+        ("evalscope", {"seed": 43}),
+        ("evalscope", {"eval_batch_size": 64}),
+        ("evalscope", {"limit": 100}),
+        ("generation", {"top_p": 0.9}),
+        ("accuracy_gate", {"golden_band_abs": 0.05}),
     ],
 )
-def test_stage_drift_after_removing_preset(tmp_path, stage, change):
-    left, _ = _controls(tmp_path)
+def test_gsm8k_drift(tmp_path, section, change):
+    left, _ = _example(tmp_path, args=[TP, "8"], scheduled=8)
     path = tmp_path / "decode.yaml"
     policy = yaml.safe_load(path.read_text())
-    policy["tiers"]["model_sanity"]["stages"][stage].update(change)
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    stage = next(s for s in stages if s["kind"] == "evalscope")
+    if section == "dataset":
+        spec_path = tmp_path / "tests/ppu/policy/datasets/gsm8k.yaml"
+        spec = yaml.safe_load(spec_path.read_text())
+        spec.update(change)
+        spec_path.write_text(yaml.safe_dump(spec))
+        stage["dataset"] = f"gsm8k@{spec['version']}"
+    elif section == "accuracy_gate":
+        policy["accuracy_gate"].update(change)
+    elif section == "generation":
+        stage["generation"].update(change)
+    else:
+        stage.update(change)
     path.write_text(yaml.safe_dump(policy))
-    right = _case(path, "model_sanity", 4, tmp_path)
-    with pytest.raises(AssertionError, match="evaluation drift"):
-        _compare(("base", "decode"), left, right, axes=CONTROL_AXES)
+    right = _case(path, "model_sanity", 8, tmp_path)
+    with pytest.raises(AssertionError, match="GSM8K drift"):
+        _compare(("base", "decode"), left, right)
 
 
 def test_shared_checkpoint_alias_and_independent_targets():
