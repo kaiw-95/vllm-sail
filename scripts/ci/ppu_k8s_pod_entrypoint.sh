@@ -341,9 +341,6 @@ cleanup_and_pack() {
     local code=$?
     trap - EXIT
     set +e
-    if [[ -n "${PPU_CI_JIT_LOCAL_DIR:-}" ]]; then
-        rm -rf -- "${PPU_CI_JIT_LOCAL_DIR}"
-    fi
     local smoke_log="${SAIL_K8S_SMOKE_SERVE_LOG:-/tmp/vllm_serve.log}"
     if [[ "${mode}" == "model-test" && ! -e "${artifacts_dir}/serve.log" && -f "${smoke_log}" && ! -L "${smoke_log}" ]]; then
         cp "${smoke_log}" "${artifacts_dir}/serve.log" >/dev/null 2>&1 || true
@@ -446,7 +443,6 @@ PY
     fi
     exit "${code}"
 }
-PPU_CI_JIT_LOCAL_DIR=''
 trap cleanup_and_pack EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -454,12 +450,9 @@ trap 'exit 143' TERM
 if [[ "$mode" == recipe-sanity || "$mode" == ppu-probe-bisect ]]; then
     # shellcheck source=scripts/ci/ppu_jit_cache.sh
     source "$(dirname -- "${BASH_SOURCE[0]}")/ppu_jit_cache.sh"
-    jit_image_ref="${PPU_CI_JIT_IMAGE_REF:-}"
-    jit_digest=''
-    if [[ "$jit_image_ref" =~ ^[^@[:space:]]+(@sha256:[0-9a-f]{64})$ ]]; then
-        jit_digest="${BASH_REMATCH[1]}"
-    fi
-    ppu_prepare_jit_caches "${PPU_CI_DG_CACHE_DIR:-$dg_cache_root}" "$jit_digest"
+    # Cover the initial device probes and older staged Recipe entrypoints.
+    export PPU_CI_DG_CACHE_DIR="${PPU_CI_DG_CACHE_DIR:-$dg_cache_root}"
+    ppu_prepare_jit_caches "$PPU_CI_DG_CACHE_DIR"
 fi
 
 verified_vllm_commit=$(tr -d '[:space:]' < "${source_dir}/.github/vllm-main-verified.commit")

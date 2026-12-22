@@ -350,20 +350,8 @@ case "${mode}" in
         tier="${TIER:-fast_sanity}"
         hf_home=$(realpath "${PPU_CI_HF_HOME}")
         [[ -d "${hf_home}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
-        jit_digest=''
-        # Inspect the ID passed to docker create, since the selected tag can
-        # move between the launcher's initial image and digest lookups.
-        if [[ "$runtime_image_digest" =~ ^@sha256:[0-9a-f]{64}$ ]]; then
-            repo_digests=$(docker image inspect "$image_id" --format '{{range .RepoDigests}}{{println .}}{{end}}' 9>&- 2>/dev/null || true)
-            while IFS= read -r repo_digest; do
-                if [[ "$repo_digest" == ?*"$runtime_image_digest" ]]; then
-                    jit_digest="$runtime_image_digest"
-                    break
-                fi
-            done <<< "$repo_digests"
-        fi
         jit_container_root=''
-        if [[ -n "$jit_digest" ]] && dg_cache_root=$(realpath -- "$dg_cache_path" 2>/dev/null) &&
+        if [[ "$dg_cache_path" == /* ]] && dg_cache_root=$(realpath -- "$dg_cache_path" 2>/dev/null) &&
             [[ -d "$dg_cache_root" && "$dg_cache_root" != / && "$dg_cache_root" != *[,\"$'\r\n']* ]]; then
             jit_container_root=/ppu-jit-cache
             create+=(--mount "type=bind,source=${dg_cache_root},target=${jit_container_root}")
@@ -372,6 +360,7 @@ case "${mode}" in
         create+=(
             --shm-size=32g
             --mount "type=bind,source=${hf_home},target=${hf_home},readonly"
+            --env PPU_CI_DG_CACHE_DIR="${jit_container_root}"
             --env HF_HOME="${hf_home}"
             --env HF_MODULES_CACHE="${hf_modules_cache}"
             --env HF_HUB_OFFLINE=1
@@ -403,11 +392,9 @@ case "${mode}" in
             )
         fi
         mount_snapshot_if_external "${model_snapshot}"
-        # shellcheck disable=SC2016
         create+=(
             --entrypoint bash "${image_id}"
-            -ec 'source "$1/ppu_jit_cache.sh"; ppu_prepare_jit_caches "$2" "$3"; exec bash "$1/ppu_e2e_recipe_sanity.sh"'
-            ppu-recipe "${container_ci_dir}" "$jit_container_root" "$jit_digest"
+            "${container_ci_dir}/ppu_e2e_recipe_sanity.sh"
         )
         ;;
 esac

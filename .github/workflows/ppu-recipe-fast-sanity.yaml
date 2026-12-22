@@ -40,8 +40,6 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
-    secrets:
-      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_mode: false
       pr_head_sha: ${{ github.sha }}

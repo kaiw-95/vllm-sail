@@ -171,7 +171,6 @@ def test_k8s_bisect_stages_fetched_objects_and_packs_only_result(tmp_path, case)
         "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
         "PPU_CI_HF_HOME": str(tmp_path),
         "PPU_CI_DG_CACHE_DIR": str(tmp_path),
-        "PPU_CI_JIT_IMAGE_REF": "registry.example/team/runtime@sha256:" + "1" * 64,
         "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
         "TMPDIR": str(tmp_path),
     }
@@ -205,9 +204,9 @@ else:
     assert arg("--sail-root") == e["SAIL_ROOT"] and arg("--sail-wheels-dir") == e["SAIL_WHEELS_DIR"]
     assert e["CUDA_VISIBLE_DEVICES"] == "0" and e["NVIDIA_VISIBLE_DEVICES"] == "void"
     assert e["HF_HOME"] == e["PPU_CI_HF_HOME"] and e["HF_HUB_OFFLINE"] == e["TRANSFORMERS_OFFLINE"] == "1"
-    cache = Path(e["PPU_CI_DG_CACHE_DIR"]) / "jit-cache-v1" / ("sha256-" + "1" * 64)
-    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == str(cache / "deepgemm")
-    assert e["TILELANG_CACHE_DIR"] == str(cache / "tilelang")
+    cache = Path(e["PPU_CI_DG_CACHE_DIR"]).resolve()
+    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == str(cache / "deepgemm/1.1.0+ppu.1")
+    assert e["TILELANG_CACHE_DIR"] == str(cache / "tilelang/0.1.7")
     out.write_text(json.dumps({"tested": arg("--candidate-sha")}))
 """)
     proc = subprocess.run(
@@ -909,6 +908,10 @@ def _install_fake_torch(
     uuids: list[str] | None = None,
 ) -> None:
     site_dir = tmp_path / "fake_torch_site"
+    for dist, version in (("deep_gemm", "1.1.0+ppu.1"), ("tilelang", "0.1.7")):
+        info = site_dir / f"{dist}-{version}.dist-info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "METADATA").write_text(f"Name: {dist}\nVersion: {version}\n")
     pkg_dir = site_dir / "torch"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     uuids_literal = repr(uuids or [])
@@ -947,8 +950,8 @@ def _install_fake_torch(
         py_shim = bin_dir / name
         py_shim.write_text(
             "#!/usr/bin/env bash\n"
+            f'export PYTHONPATH="{site_dir}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
             'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && ( "${3:-}" == "-c" || "${4:-}" == zhenwu_m890 ) ]]; then\n'
-            f'  export PYTHONPATH="{site_dir}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
             f'  shift 2; exec "{sys.executable}" -B "$@"\n'
             "fi\n"
             f'exec "{sys.executable}" "$@"\n',

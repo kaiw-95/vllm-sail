@@ -492,7 +492,6 @@ jobs:
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
-          PPU_CI_JIT_IMAGE_REF: ${{ steps.runtime-image.outputs.image }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
           SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && '195' || '110') || '' }}
         with:

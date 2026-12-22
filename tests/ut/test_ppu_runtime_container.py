@@ -63,15 +63,13 @@ def test_runtime_wrapper_keeps_dynamic_module_cache_writable(branch):
     assert '--env HF_MODULES_CACHE="${hf_modules_cache}"' in branch_body
 
 
-@pytest.mark.parametrize("matching_digest", [True, False])
-def test_runtime_wrapper_mounts_jit_cache_for_the_actual_image(
-    tmp_path, matching_digest
-):
+@pytest.mark.parametrize("has_mount", [True, False])
+def test_recipe_mount_is_independent_of_image_digest(tmp_path, has_mount):
     image_id = "sha256:" + "1" * 64
-    digest = "@sha256:" + "2" * 64
     image = "registry.example/team/runtime:stable"
     cache = tmp_path / "nas override"
-    cache.mkdir()
+    if has_mount:
+        cache.mkdir()
     hf = tmp_path / "hf"
     model = hf / "hub/models--test--model"
     (model / "refs").mkdir(parents=True)
@@ -92,8 +90,6 @@ if a[0] == "create":
 elif a[:2] == ["image", "inspect"]:
     if a[-1] == "{{{{.Id}}}}":
         print({image_id!r})
-    elif a[2] == {image!r} or {matching_digest!r}:
-        print("registry.example/team/runtime" + {digest!r})
 """
     )
     docker.chmod(0o755)
@@ -124,14 +120,17 @@ elif a[:2] == ["image", "inspect"]:
     subprocess.run(["bash", str(SCRIPT), "recipe-sanity"], env=env, check=True)
     create = json.loads(invocation.read_text())
     entrypoint = create[create.index("--entrypoint") + 1 :]
-    assert entrypoint[:3] == ["bash", image_id, "-ec"]
-    assert 'ppu_prepare_jit_caches "$2" "$3"' in entrypoint[3]
-    if matching_digest:
+    assert entrypoint == [
+        "bash",
+        image_id,
+        "/source/scripts/ci/ppu_e2e_recipe_sanity.sh",
+    ]
+    if has_mount:
         assert f"type=bind,source={cache.resolve()},target=/ppu-jit-cache" in create
-        assert entrypoint[-2:] == ["/ppu-jit-cache", digest]
+        assert "PPU_CI_DG_CACHE_DIR=/ppu-jit-cache" in create
     else:
         assert not any("target=/ppu-jit-cache" in arg for arg in create)
-        assert entrypoint[-2:] == ["", ""]
+        assert "PPU_CI_DG_CACHE_DIR=" in create
 
 
 @pytest.mark.parametrize("mode", ["pin-ut", "upstream-reuse"])
@@ -412,8 +411,7 @@ def test_runtime_container_mounts_trusted_ci_entrypoint_for_separate_target_sour
     assert 'container_ci_dir="/trusted-ci"' in text
     assert "target=/trusted-ci,readonly" in text
     assert "--env PPU_CI_SOURCE_ROOT=/source" in text
-    assert 'exec bash "$1/ppu_e2e_recipe_sanity.sh"' in text
-    assert 'ppu-recipe "${container_ci_dir}"' in text
+    assert '"${container_ci_dir}/ppu_e2e_recipe_sanity.sh"' in text
 
 
 def test_runtime_container_prebuilt_mode_guards_and_relaxed_wheels():

@@ -49,7 +49,6 @@ jobs:
       run_all_tests: ${{ steps.validate.outputs.run_all_tests }}
       changed_files: ${{ steps.validate.outputs.changed_files }}
       upstream_reuse_only: ${{ steps.validate.outputs.upstream_reuse_only }}
-      runtime_image_pin: ${{ steps.runtime-image.outputs.runtime_image_pin }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,12 +63,6 @@ jobs:
           INPUTS_JSON: ${{ toJSON(inputs) }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_ci_command validate
-      - name: Resolve the Fast Sanity runtime image for JIT caches
-        id: runtime-image
-        if: steps.validate.outputs.skip_ppu != 'true' && steps.validate.outputs.upstream_reuse_only != 'true'
-        env:
-          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
-        run: python3 -I scripts/ci/ppu_ci_images.py --resolve-runtime-image-pin --github-output "$GITHUB_OUTPUT"
 
   cpu:
     needs: validate
@@ -89,7 +82,6 @@ jobs:
       actions: read
     uses: ./.github/workflows/ppu-build-and-test.yaml
     with:
-      runtime_image_pin: ${{ needs.validate.outputs.runtime_image_pin }}
       pr_head_sha: ${{ inputs.head_sha }}
       skip_ppu: ${{ needs.validate.outputs.skip_ppu == 'true' }}
       existing_build_run_id: ${{ needs.validate.outputs.existing_build_run_id }}

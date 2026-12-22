@@ -2,13 +2,7 @@ name: PPU recipe fast sanity
 
 on:
   workflow_call:
-    secrets:
-      PPU_CI_MANIFEST_PULL_AUTH:
-        required: false
     inputs:
-      runtime_image_pin:
-        type: string
-        default: ''
       pr_mode:
         type: boolean
         default: false
@@ -268,7 +262,6 @@ jobs:
           github-server-url: https://github.com
           ref: ${{ github.event_name == 'pull_request' && github.event.repository.default_branch || github.sha }}
           sparse-checkout: |
-            scripts/ci/ppu_ci_images.py
             scripts/ci/ppu_recipe_retention.py
             scripts/ci/ppu_recipe_diagnostics.py
           path: ${{ steps.runtime.outputs.trusted_host_rel }}
@@ -378,24 +371,6 @@ jobs:
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
 
-      - name: Pin the selected runtime image for JIT cache reuse
-        id: jit-image
-        env:
-          PPU_CI_RUNTIME_IMAGE: ${{ steps.runtime-image.outputs.image }}
-          PPU_CI_RUNTIME_IMAGE_PIN: ${{ inputs.runtime_image_pin }}
-          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
-          TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
-        run: |
-          selector="$TRUSTED_HOST_DIR/scripts/ci/ppu_ci_images.py"
-          # A PR may exercise this workflow before the selector lands on main.
-          if python3 -I "$selector" --help | grep -q -- --pin-runtime-image; then
-            python3 -I "$selector" --pin-runtime-image --github-output "$GITHUB_OUTPUT"
-          else
-            printf '::warning::Trusted runtime selector cannot pin the image for JIT caching.\n'
-            printf '::add-mask::%s\n' "$PPU_CI_RUNTIME_IMAGE"
-            printf 'image=%s\n' "$PPU_CI_RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Run recipe fast sanity on K8s PPU cluster
         id: recipe
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
@@ -416,13 +391,12 @@ jobs:
           TIER: fast_sanity
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
-          PPU_CI_JIT_IMAGE_REF: ${{ steps.jit-image.outputs.image }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: ${{ matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
-          image: ${{ steps.jit-image.outputs.image }}
+          image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
           source_dir: /workspace/staged

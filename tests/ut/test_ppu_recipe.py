@@ -1589,6 +1589,11 @@ def test_validate_rejects_unknown_keys_bad_env_json_and_leaks(tmp_path: Path) ->
         lambda d: d["model"]["base_env"].update({"DG_USE_MOE_DYNAMIC_TILE": "1"}),
         "ppu.external_env",
     )
+    for name in ("DG_JIT_CACHE_DIR", "DG_CACHE_DIR"):
+        _check_bad_recipe(
+            lambda d, name=name: d["model"]["base_env"].update({name: "override"}),
+            "runtime-mode env",
+        )
     _check_bad_recipe(
         lambda d: d["model"]["base_args"].extend(["--hf-overrides", "not-json"]),
         "invalid JSON",

@@ -1259,8 +1259,7 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         assert step["with"]["node_selector"] == "board-type=ZW-M890P"
         assert step["with"]["nproc_per_node"] == 1
         assert step["with"]["default_nas_mounts"] == "none"
-        assert step["with"]["image"] == "${{ steps.jit-image.outputs.image }}"
-        assert step["env"]["PPU_CI_JIT_IMAGE_REF"] == step["with"]["image"]
+        assert step["with"]["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert step["with"]["log_dir"] == f"${{{{ steps.runtime.outputs.{log} }}}}"
         assert (
             step["env"]["SAIL_K8S_ART_NONCE"]

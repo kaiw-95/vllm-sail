@@ -118,6 +118,8 @@ ALLOWED_ENV_PREFIXES = (
 FORBIDDEN_RECIPE_ENV = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
+        "DG_CACHE_DIR",
+        "DG_JIT_CACHE_DIR",
         "HF_DATASETS_CACHE",
         "HF_DATASETS_OFFLINE",
         "HF_HOME",

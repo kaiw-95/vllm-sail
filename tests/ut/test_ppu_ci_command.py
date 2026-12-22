@@ -2064,6 +2064,7 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         ".github/workflows/_ppu-upstream-reuse.yaml",
         "scripts/ci/ppu_upstream_reuse.sh",
         "scripts/ci/ppu_runtime_container.sh",
+        "scripts/ci/ppu_jit_cache.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
         "scripts/ci/ppu_upstream_reuse.py",

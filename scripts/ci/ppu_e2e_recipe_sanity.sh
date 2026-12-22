@@ -201,6 +201,12 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
 fi
 
 record_phase runtime_dependencies
+if [[ -n "${PPU_CI_DG_CACHE_DIR+x}" ]]; then
+    # Docker enters here directly. A bisect candidate may have a new venv.
+    # shellcheck source=scripts/ci/ppu_jit_cache.sh
+    source "${CI_SCRIPT_DIR}/ppu_jit_cache.sh"
+    ppu_prepare_jit_caches "$PPU_CI_DG_CACHE_DIR"
+fi
 image_stack="/tmp/ppu-recipe-image-stack.json"
 if [[ "${TIER}" == "light_perf" ]]; then
     image_stack="${RESULTS_DIR}/image-stack.json"
@@ -215,7 +221,9 @@ if [[ "${TIER}" == "model_sanity" ]]; then
     printf 'pyarrow<26\n' >> "${PIP_CONSTRAINT}"
 fi
 
+installed_dependencies=false
 if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
+    installed_dependencies=true
     # shellcheck source=scripts/ci/ppu_ci_deps.sh
     source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
     python -m pip install --no-index --no-deps --force-reinstall "${vllm_wheel}"
@@ -225,14 +233,23 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
     if [[ "${TIER}" == "model_sanity" ]]; then
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
             ppu_ci_pip_install_online "evalscope==1.14.1"
-        python -c 'from evalscope import TaskConfig, run_task'
     fi
 elif [[ "${TIER}" == "model_sanity" ]]; then
     if ! python -c 'from evalscope import TaskConfig, run_task' >/dev/null 2>&1; then
+        installed_dependencies=true
         # shellcheck source=scripts/ci/ppu_ci_deps.sh
         source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
             ppu_ci_pip_install_online "evalscope==1.14.1"
+    fi
+fi
+
+if [[ "$installed_dependencies" == true ]]; then
+    # Re-read metadata after the overlay, before importing the updated stack.
+    if [[ -n "${PPU_CI_DG_CACHE_DIR+x}" ]]; then
+        ppu_prepare_jit_caches "$PPU_CI_DG_CACHE_DIR"
+    fi
+    if [[ "${TIER}" == "model_sanity" ]]; then
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 fi

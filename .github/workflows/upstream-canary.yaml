@@ -838,7 +838,6 @@ jobs:
           github-server-url: https://github.com
           ref: ${{ github.sha }}
           sparse-checkout: |
-            scripts/ci/ppu_ci_images.py
             scripts/ci/ppu_jit_cache.sh
             scripts/ci/ppu_k8s_pod_entrypoint.sh
             scripts/ci/ppu_recipe_retention.py
@@ -954,14 +953,6 @@ jobs:
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
 
-      - name: Pin the selected runtime image for JIT cache reuse
-        id: jit-image
-        env:
-          PPU_CI_RUNTIME_IMAGE: ${{ steps.runtime-image.outputs.image }}
-          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
-          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
-        run: python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --pin-runtime-image --github-output "$GITHUB_OUTPUT"
-
       - name: Run 1-card Qwen3.8-27B TP1 smoke on K8s PPU cluster
         id: smoke
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
@@ -981,14 +972,13 @@ jobs:
           POLICY_PATH: tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
           TIER: fast_sanity
           PPU_CI_RECIPE_HARDWARE: zhenwu_m890
-          PPU_CI_JIT_IMAGE_REF: ${{ steps.jit-image.outputs.image }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: 1
           node_selector: board-type=ZW-M890P
           job_suffix: probe-smoke
-          image: ${{ steps.jit-image.outputs.image }}
+          image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
@@ -1518,14 +1508,13 @@ jobs:
           CONTROL_SHA: ${{ steps.upstream.outputs.control_sha }}
           FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
           PPU_CI_RECIPE_HARDWARE: zhenwu_m890
-          PPU_CI_JIT_IMAGE_REF: ${{ steps.jit-image.outputs.image }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: 1
           node_selector: board-type=ZW-M890P
           job_suffix: probe-bisect
-          image: ${{ steps.jit-image.outputs.image }}
+          image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
@@ -1735,8 +1724,6 @@ jobs:
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
-    secrets:
-      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     permissions:
       contents: read
       actions: read

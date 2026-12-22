@@ -36,6 +36,7 @@ def run_recipe(tmp_path):
     for name in (
         Path(ENTRYPOINT).name,
         "ppu_ci_deps.sh",
+        "ppu_jit_cache.sh",
         "ppu_wheel_manifest.py",
         "ppu_recipe.py",
         "ppu_recipe_runner.py",
@@ -59,10 +60,20 @@ from pathlib import Path
 args = sys.argv[1:]
 if args[:2] == ['-IB', '-']:
     os.execv(sys.executable, [sys.executable, *args])
+if args[:2] == ['-B', '-']:
+    assert 'PYTHONPATH' not in os.environ
+    os.environ['PYTHONPATH'] = os.environ['TEST_SITE']
+    os.execv(sys.executable, [sys.executable, *args])
 with open(os.environ['CALL_TRACE'], 'a', encoding='utf-8') as trace:
     trace.write(json.dumps(args) + '\\n')
 if args[:2] == ['-m', 'pip']:
     assert (Path(os.environ['RESULTS_DIR']) / 'provenance.json').is_file()
+    if 'TEST_SITE' in os.environ:
+        (Path(os.environ['TEST_SITE']) / 'tilelang-1.dist-info/METADATA').write_text(
+            'Name: tilelang\\nVersion: 0.1.8+overlay\\n')
+if args and args[0] == '-' and 'TEST_SITE' in os.environ and args[1] == os.environ['RESULTS_DIR']:
+    assert os.environ['TILELANG_CACHE_DIR'].endswith('/tilelang/0.1.8+overlay')
+    assert os.environ['DG_JIT_CACHE_DIR'].endswith('/deepgemm/1.1.0')
 if args == ['-', 'transformers', '']:
     print('transformers==5.19.0')
 if args and args[0].endswith('/ppu_recipe_runner.py'):
@@ -86,7 +97,11 @@ if args and args[0].endswith('/ppu_recipe_runner.py'):
         }
         (wheels / manifest.MANIFEST).write_text(json.dumps(wheel_manifest))
         env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("PPU_CI_DG_CACHE_DIR", "TEST_SITE")
+            },
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "CALL_TRACE": str(trace),
             "HF_HOME": str(tmp_path / "hf cache"),
@@ -187,6 +202,20 @@ def test_mixed_wheel_is_only_allowed_in_pr_fast_sanity(
         assert "SAIL wheel revision must match the recipe checkout" in proc.stderr
         assert calls == []
         assert not output.exists()
+
+
+def test_recipe_refreshes_jit_versions_after_install_before_platform_imports(
+    run_recipe, tmp_path
+):
+    run, _, _, _ = run_recipe
+    for package, version in (("deep_gemm", "1.1.0"), ("tilelang", "0.1.7")):
+        info = tmp_path / f"{package}-1.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Name: {package}\nVersion: {version}\n")
+    proc, _, _ = run(PPU_CI_DG_CACHE_DIR=str(tmp_path), TEST_SITE=str(tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    assert "tilelang/0.1.7" in proc.stderr
+    assert "tilelang/0.1.8+overlay" in proc.stderr
 
 
 def test_exact_wheels_and_private_results(run_recipe):
@@ -296,6 +325,7 @@ def test_trusted_entrypoint_runs_prebuilt_mode_against_older_source_tree(
     trusted_ci.mkdir()
     for name in (
         "ppu_e2e_recipe_sanity.sh",
+        "ppu_jit_cache.sh",
         "ppu_wheel_manifest.py",
         "ppu_image_stack.py",
     ):
@@ -307,7 +337,11 @@ def test_trusted_entrypoint_runs_prebuilt_mode_against_older_source_tree(
         ["bash", str(trusted_ci / "ppu_e2e_recipe_sanity.sh")],
         cwd=tmp_path,
         env={
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("PPU_CI_DG_CACHE_DIR", "TEST_SITE")
+            },
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "CALL_TRACE": str(trace),
             "PPU_CI_SOURCE_ROOT": str(source),

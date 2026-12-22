@@ -248,6 +248,33 @@ default image repository unless the runner sets the respective
 release image on all eligible runners and merge the release workflow before
 enabling the default-branch cron fan-out.
 
+### PPU Recipe JIT caches
+
+Fast Sanity, Nightly Recipe, Canary smoke and bisect, and the Docker Recipe
+launcher reuse the existing writable DeepGEMM mount (`PPU_CI_DG_CACHE_DIR`).
+The workload Python reads the installed `deep_gemm` and `tilelang` distribution
+versions with `importlib.metadata`, including local build suffixes such as
+`+v1.1.0.ppu2.2.1`. It checks again after installing dependencies.
+
+- `DG_JIT_CACHE_DIR` and `DG_CACHE_DIR` point to `<root>/deepgemm/<version>`.
+- `TILELANG_CACHE_DIR` points to `<root>/tilelang/<version>`. TileLang
+  stages files in `tmp` under that directory for same-filesystem renames.
+
+Each library starts cold on its first use of a version. Missing or invalid
+metadata and unusable directories cause a local fallback for the affected
+library. Check the final `PPU JIT cache` lines for each path or fallback reason.
+Reverting the change restores the old paths without migrating or deleting data.
+
+Identical versions share binaries across images. Different devices, SAIL SDKs,
+compilers or builds with the same version may be incompatible. Only share a
+writable mount across mutually trusted, compatible workloads. Use separate
+mounts when isolation is required. Directory names provide no access control.
+
+To verify reuse, compare two normal CI runs of the same workload on separate
+Pods with matching package versions. Check that both persistent paths match,
+the workload succeeds, and kernel logs show hits or fewer compilations on
+the second run. With only one package upgraded, only its path should change.
+
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to
