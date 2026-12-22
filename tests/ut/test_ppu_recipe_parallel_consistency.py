@@ -3,6 +3,7 @@
 
 import json
 import os
+from collections import Counter
 from itertools import combinations
 from pathlib import Path
 from pprint import pformat
@@ -18,6 +19,9 @@ TP = "--tensor-parallel-size"
 DP = "--data-parallel-size"
 PP = "--pipeline-parallel-size"
 EP = "--enable-expert-parallel"
+PCP = "--prefill-context-parallel-size"
+DCP = "--decode-context-parallel-size"
+LOCAL_DP = "--data-parallel-size-local"
 
 # Guard against a policy disappearing from selection or switching groups.
 # New pairs are discovered automatically, with no deployment allowlist.
@@ -41,26 +45,38 @@ def _serving(resolved, scheduled):
             if alias in flags:
                 del flags[alias]
                 flags[positive] = False
-    flags.setdefault(EP, False)
-    for axis in (TP, DP, PP):
+        flags.setdefault(positive, False)
+    for axis in (TP, DP, PP, PCP, DCP):
         flags[axis] = int(flags.get(axis, 1))
+    flags[LOCAL_DP] = int(flags.get(LOCAL_DP, flags[DP]))
+    flags["--api-server-count"] = resolved["api_server_count"]
 
     # Single-node CI runs every DP rank locally. EP shares the ranks. The
     # topology is a capacity bound (DeepSeek TP4 runs on an eight-card node).
     assert resolved["topology"]["kind"] == "single_node"
     assert resolved["topology"]["nodes"] == 1
-    assert flags[DP] == resolved["dp_size"] == resolved["dp_size_local"]
-    pcp = int(flags.get("--prefill-context-parallel-size", 1))
-    world = flags[TP] * flags[DP] * flags[PP] * pcp
+    assert (
+        flags[DP] == resolved["dp_size"] == resolved["dp_size_local"] == flags[LOCAL_DP]
+    )
+    # DCP reuses ranks, including the full TP x PCP block with PCP enabled.
+    assert flags[DCP] > 0
+    if flags[PCP] == 1:
+        assert flags[TP] % flags[DCP] == 0, "DCP must divide TP"
+    else:
+        assert flags[DCP] in {1, flags[PCP], flags[TP] * flags[PCP]}
+    world = flags[TP] * flags[DP] * flags[PP] * flags[PCP]
     assert scheduled == resolved["ppu_count"] == world, "ppu_count vs parallel sizes"
     capacity = resolved["topology"]["devices_per_node"]
     assert world <= capacity, "parallel sizes exceed devices_per_node"
+    # A different public endpoint name or unused node capacity does not
+    # exercise a different engine. Keep the actual server and runtime env.
+    del flags["--served-model-name"]
     return {
         **flags,
         **dict(env),
         "runtime_env": resolved["runtime_env"],
+        "layer_override": resolved["layer_override"],
         "ppu_count": scheduled,
-        "devices_per_node": capacity,
     }
 
 
@@ -84,16 +100,25 @@ def _gsm8k(policy, root):
         "few_shot_random": spec["few_shot_random"],
         "filters": spec["filters"],
         "num_expected": spec["num_expected"],
-        "limit": stage.get("limit"),
+        "limit": spec["num_expected"] if stage.get("limit") is None else stage["limit"],
         "seed": stage["seed"],
         "eval_batch_size": stage["eval_batch_size"],
         "generation": stage["generation"],
-        "accuracy_gate": policy["accuracy_gate"],
+        "accuracy_gate": {
+            key: policy["accuracy_gate"][key] for key in ("method", "golden_band_abs")
+        },
     }
 
 
 def _check_golden(resolved, evaluation):
     """Bind even shared dataset changes to the board's accuracy reference."""
+    # Older goldens contain local dataset paths or omit filters entirely.
+    # Check the public workload here even when every policy changes together.
+    assert evaluation["dataset"] == "gsm8k@2026-11", "dataset"
+    assert evaluation["dataset_asset"] == "evalscope-gsm8k-offline", "dataset_asset"
+    assert evaluation["filters"] == {"remove_until": "</think>"}, "filters"
+    assert evaluation["limit"] == evaluation["num_expected"] == gate.GSM8K_FULL_SIZE
+    assert evaluation["seed"] == 42
     chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
     key = resolved["golden_model_key"]
     path = (
@@ -101,6 +126,9 @@ def _check_golden(resolved, evaluation):
     )
     golden = gate.read_golden(path)
     assert golden["model"] == key
+    dataset_id = golden["dataset"].get("dataset_id", "")
+    if "@" in dataset_id:
+        assert dataset_id == evaluation["dataset"]
     assert gate.check_golden_identity(
         golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
     ) == (True, None)
@@ -110,8 +138,9 @@ def _check_golden(resolved, evaluation):
         assert evaluation[field] == golden["dataset"][field], field
     accuracy = evaluation["accuracy_gate"]
     assert accuracy["method"] == "golden_band"
-    assert accuracy["golden_band_abs"] == golden["tolerance"]["abs"]
-    assert golden["tolerance"]["mode"] == "band"
+    tolerance = {**gate.DEFAULT_TOLERANCE, **golden.get("tolerance", {})}
+    assert accuracy["golden_band_abs"] == tolerance["abs"]
+    assert tolerance["mode"] == "band"
 
 
 def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
@@ -131,12 +160,13 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
 
 
 def _same_group(a, b):
-    if any(a[k] != b[k] for k in ("model_id", "hardware", "precision")):
+    if a["hardware"] != b["hardware"]:
         return False
-    # A changed checkpoint cannot split a variant or golden group. Include
-    # aliases that share weights even if their variant names differ.
-    return any(
-        a[key] == b[key] for key in ("variant", "golden_model_key", "hf_model_id")
+    # Aliases can change model, variant or precision labels. A single board
+    # golden must never arbitrate two checkpoints, even across recipe files.
+    return (
+        a["hf_model_id"] == b["hf_model_id"]
+        or a["golden_model_key"] == b["golden_model_key"]
     )
 
 
@@ -154,8 +184,19 @@ def _compare(pair, left, right):
         if before.get(key) != after.get(key)
     }
     report = f"{a['tier']} {pair[0]} -> {pair[1]}\n{pformat(delta)}"
-    assert delta.keys() - {"devices_per_node"}, f"duplicate launch: {report}"
+    assert delta, f"duplicate launch: {report}"
     print(report)
+
+
+def _check_selection(rows, tier, root=recipe.DEFAULT_POLICY_ROOT):
+    expected = {
+        path.stem
+        for path in (root / "models").glob("*.yaml")
+        if tier in recipe._load_yaml(path).get("tiers", {})
+    }
+    assert Counter(row["key"] for row in rows) == Counter(expected), tier
+    for row in rows:
+        assert row["policy_path"] == f"tests/ppu/policy/models/{row['key']}.yaml"
 
 
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])
@@ -165,10 +206,21 @@ def test_selected_parallel_policies(tier, monkeypatch):
         if key.startswith(("VLLM_", "PPU_", "CUDA_VISIBLE_DEVICES")):
             monkeypatch.delenv(key)
     rows = build_recipe_matrix("all", tier, hardware=None)["include"]
-    cases = {
-        row["key"]: _case(recipe.REPO_ROOT / row["policy_path"], tier, row["ppu_count"])
-        for row in rows
-    }
+    _check_selection(rows, tier)
+    cases = {}
+    for row in rows:
+        case = _case(recipe.REPO_ROOT / row["policy_path"], tier, row["ppu_count"])
+        resolved = case[0]
+        for key in (
+            "hardware",
+            "variant",
+            "preset",
+            "golden_model_key",
+            "config_digest",
+        ):
+            assert row.get(key) == resolved[key], (row["key"], key)
+        assert row["model_id"] == resolved["hf_model_id"]
+        cases[row["key"]] = case
 
     seen = set()
     for pair in combinations(sorted(cases), 2):
@@ -177,8 +229,8 @@ def test_selected_parallel_policies(tier, monkeypatch):
             continue
         seen.add(pair)
         _compare(pair, left, right)
+    assert NIGHTLY_PAIRS <= seen, f"{tier} pair missing or split"
     if tier == "model_sanity":
-        assert NIGHTLY_PAIRS <= seen, "expected evaluation pair missing or split"
         for resolved, _, evaluation in cases.values():
             _check_golden(resolved, evaluation)
 
@@ -222,11 +274,13 @@ def _example(tmp_path, *, args=(), scheduled=4, checkpoint="Example/Model"):
     "args,scheduled",
     [
         ([TP, "8"], 8),
+        ([TP, "1", DP, "2", EP, PP, "2"], 4),
+        ([TP, "2", PCP, "2", DCP, "4"], 4),
         (["--speculative-config", '{"method":"mtp","num_speculative_tokens":2}'], 4),
         (["--kv-cache-dtype", "fp8"], 4),
         (["--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}'], 4),
     ],
-    ids=["device-count", "mtp", "kv-cache", "graph"],
+    ids=["device-count", "dp-ep-pp", "pcp", "mtp", "kv-cache", "graph"],
 )
 def test_deployment_can_vary(tmp_path, args, scheduled):
     cases = _example(tmp_path, args=args, scheduled=scheduled)
@@ -234,7 +288,23 @@ def test_deployment_can_vary(tmp_path, args, scheduled):
 
 
 def test_duplicate_despite_preset_and_equivalent_spelling(tmp_path):
-    cases = _example(tmp_path, args=["--disable-expert-parallel", DP, "1", f"{TP}=4"])
+    cases = _example(
+        tmp_path,
+        args=[
+            "--disable-expert-parallel",
+            "--no-enforce-eager",
+            DP,
+            "1",
+            f"{TP}=4",
+            LOCAL_DP,
+            "1",
+            DCP,
+            "1",
+            PCP,
+            "1",
+            "--api-server-count=1",
+        ],
+    )
     with pytest.raises(AssertionError, match="duplicate launch"):
         _compare(("base", "decode"), *cases)
 
@@ -244,6 +314,28 @@ def test_parallelism_must_fit_schedule_and_topology(tmp_path):
         _example(tmp_path, scheduled=2)
     with pytest.raises(recipe.ValidationError, match="topology capacity"):
         _example(tmp_path, args=[TP, "4", PP, "4"], scheduled=16)
+    with pytest.raises(AssertionError, match="DCP must divide TP"):
+        _example(tmp_path, args=[DCP, "3"])
+
+
+@pytest.mark.parametrize("copies", [0, 2])
+def test_selector_cannot_drop_or_repeat_a_policy(tmp_path, copies):
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "new.yaml").write_text("tiers: {model_sanity: {}}")
+    row = {"key": "new", "policy_path": "tests/ppu/policy/models/new.yaml"}
+    with pytest.raises(AssertionError, match="model_sanity"):
+        _check_selection([row] * copies, "model_sanity", tmp_path)
+
+
+def test_real_preset_alias_is_a_duplicate_launch():
+    path = recipe.DEFAULT_RECIPES_ROOT / "deepseek-ai/DeepSeek-V4-Flash.yaml"
+    cases = []
+    for preset in ("decode", "dp_ep_low_latency"):
+        resolved = recipe.resolve_recipe(path, preset=preset, base_env={})
+        cases.append((resolved, _serving(resolved, resolved["ppu_count"]), None))
+    with pytest.raises(AssertionError, match="duplicate launch"):
+        _compare(("decode", "dp_ep_low_latency"), *cases)
 
 
 def test_checkpoint_drift_does_not_split_group(tmp_path):
@@ -269,7 +361,16 @@ def test_probe_bench_and_server_seed_are_independent(tmp_path):
     _compare(("base", "decode"), left, _case(path, "model_sanity", 4, tmp_path))
 
 
-def test_shared_few_shot_change_still_conflicts_with_golden():
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("few_shot_num", 5),
+        ("dataset", "gsm8k@next"),
+        ("filters", {}),
+        ("dataset_asset", "other"),
+    ],
+)
+def test_shared_dataset_drift(field, value):
     path = recipe.DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
     policy = yaml.safe_load(path.read_text())
     resolved = recipe.resolve_recipe(
@@ -279,8 +380,8 @@ def test_shared_few_shot_change_still_conflicts_with_golden():
         base_env={},
     )
     evaluation = _gsm8k(policy, recipe.REPO_ROOT)
-    evaluation["few_shot_num"] += 1
-    with pytest.raises(AssertionError, match="few_shot_num"):
+    evaluation[field] = value
+    with pytest.raises(AssertionError, match=field):
         _check_golden(resolved, evaluation)
 
 
@@ -288,6 +389,17 @@ def test_revision_is_part_of_main_weights(tmp_path):
     cases = _example(tmp_path, args=["--revision", "other"])
     with pytest.raises(AssertionError, match="revision"):
         _compare(("base", "decode"), *cases)
+
+
+def test_full_limit_and_reporting_metadata_are_equivalent(tmp_path):
+    left, _ = _example(tmp_path, args=[TP, "8"], scheduled=8)
+    path = tmp_path / "decode.yaml"
+    policy = yaml.safe_load(path.read_text())
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    next(s for s in stages if s["kind"] == "evalscope")["limit"] = gate.GSM8K_FULL_SIZE
+    policy["accuracy_gate"].pop("save_per_question")
+    path.write_text(yaml.safe_dump(policy))
+    _compare(("base", "decode"), left, _case(path, "model_sanity", 8, tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -334,6 +446,10 @@ def test_shared_checkpoint_alias_and_independent_targets():
     alias = recipe.resolve_recipe(path, variant="tp1", base_env={})
     other_board = recipe.resolve_recipe(path, hardware="zhenwu_810e", base_env={})
     assert _same_group(base, alias)
+    assert _same_group(
+        base, dict(alias, model_id="alias", precision="BF16", golden_model_key="other")
+    )
     assert not _same_group(base, other_board)
     other_weights = dict(alias, hf_model_id="Example/Other", golden_model_key="other")
     assert not _same_group(base, other_weights)
+    assert not _same_group(base, dict(other_weights, variant="default"))
