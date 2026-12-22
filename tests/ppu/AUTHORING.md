@@ -95,6 +95,22 @@ including its default features. There is no implicit `prefill` selection.
 For example, Qwen3.8-27B on Zhenwu 810E uses `--max-num-seqs 512` at baseline
 and `32` under the policy's explicit `prefill` preset.
 
+Use the exact, case-sensitive slot names below. `default` is a variant
+name. Neither `base` nor `default` is a preset. The policy filename, stage
+ID and documentation label never select a preset.
+
+| Consumer | Selection | Effective launch |
+| --- | --- | --- |
+| Standalone recipe | Omit `--preset` or name one declared slot | Baseline or selected slot for the variant and hardware |
+| `tiers.fast_sanity` | Optional `preset` | One server. Omitted or null means baseline. |
+| `tiers.model_sanity.stages[]` | Optional `preset` on each of `sanity`, `evalscope`, `bench` | All three select the same name or all use baseline. Even compatible aliases are different names. |
+| `tiers.light_perf` | Exactly one of `presets`, `preset`, legacy `groups` | Ordered, unique forward benchmarks or legacy grouped cases. A named selection must include a benchmark command. |
+
+When resolving a sanity policy, an explicit CLI `--preset` overrides its
+selection for that launch. Light Perf restricts it to the policy list.
+Neither sanity tier accepts a forward command. PD roles belong to the
+static catalog and cannot be launched by the single-node sanity runner.
+
 Choose slots by workload. Read the resolved flags for the actual TP, DP, EP,
 cache and speculative decoding settings. For example, GLM-5.3 uses TP8 with
 MTP for `decode`, while DeepSeek-V4.1-Flash on M890 uses DP8+EP with
@@ -114,8 +130,11 @@ can use it.
 
 Keep existing specialized slots when policies depend on them.
 
-- `dp_ep_low_latency` selects single-node low-latency DP+EP. It can be a
-  compatibility alias for `decode`, as on DeepSeek-V4-Flash M890.
+- `dp_ep_low_latency` selects single-node low-latency DP+EP. On DeepSeek-V4-Flash
+  M890 it shares the `decode` launch through YAML anchors. Keep the alias
+  `ci_only` so the public bundle lists the deployment once and the
+  `deepseek-v4-flash-dp-ep` policy keeps its name. On Qwen3.8-Flash-Next the
+  slot is a separate deployment. Never rewrite names across models.
 - `tp8` selects a dedicated TP8 layout, such as MiniMax-M3 INT8 serving.
 - `decode_nographs` covers eager decode. The DeepSeek 810E eager presets
   can run Fast Sanity but cannot serve the graph-enabled Model Sanity stages.
@@ -172,13 +191,19 @@ settings, selected features, the preset, the preset's matching
 `hardware_overrides` entry, and the preset's matching `variant_overrides` entry,
 in that order. Policy runtime switches are applied last.
 
-- Preset overrides are keyed by hardware ID or variant name. Their keys must
-  respect the preset's `hardware` and `variants` selectors. Within an override,
+- A preset applies to each compatible variant and board unless narrowed by
+  `hardware` or a non-empty, unique `variants` list. An override changes an
+  existing target. It cannot add one. For example, an 810E-only preset on
+  Qwen3.8-27B cannot override the M890-only `tp1` variant, even when
+  `variants` is omitted. Within an override,
   use `topology`, `tp`, `select`, `args`, `env`, `remove_args`, or
-  `json_args`. For example, an MXFP4-only PD override can pin `--block-size 256`.
-  `json_args` deep-merges recognized JSON options, including `--kernel-config`
-  and `--speculative-config`.
-- The same preset precedence applies to `select.features` before applying
+  `json_args`. Each layer removes bare flag names, applies `tp`, deep-merges
+  `json_args` (for example `--kernel-config`), then applies `args`. Later flags
+  replace earlier values, including entire JSON values and inverse booleans.
+  Choose either `tp` or `--tensor-parallel-size` in a given layer. Environment
+  keys merge individually. A new topology replaces the entire previous one.
+- List each `ppu.default_features` name once. The same preset precedence
+  applies to `select.features` before applying
   the selected feature arguments. `false` disables a feature. `true` enables it
   with its default mode (or first mode if no default is declared). A non-empty
   string selects a named mode, such as `spec_decoding: dspark`.

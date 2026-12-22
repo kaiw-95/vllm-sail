@@ -4527,6 +4527,118 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     assert selected_810e[0]["ppu_count"] == 16
 
 
+@pytest.mark.parametrize(
+    "settings,field",
+    [
+        ({"variants": ["tp1", "tp1"]}, "variants"),
+        ({"hardware": "zhenwu_810e", "variant_overrides": {"tp1": {}}}, "tp1"),
+        ({"variants": ["tp1"], "hardware_overrides": {"zhenwu_810e": {}}}, "810e"),
+        ({"tp": 1, "args": ["--tensor-parallel-size=2"]}, "tp"),
+        ({"remove_args": ["--max-model-len=16384"]}, "remove_args"),
+    ],
+)
+def test_preset_scope_and_override_errors(settings, field):
+    doc = ppu_recipe._load_yaml(RECIPES_DIR / "Qwen/Qwen3.8-27B.yaml")
+    doc["presets"]["decode"] = settings
+    with pytest.raises(ppu_recipe.ValidationError, match=rf"presets.decode.*{field}"):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+def test_preset_feature_and_argument_precedence(tmp_path):
+    doc = ppu_recipe._load_yaml(RECIPES_DIR / "Qwen/Qwen3.8-27B.yaml")
+    doc["features"] = {
+        "budget": {
+            "modes": {
+                "small": {"args": ["--max-num-seqs", "16"]},
+                "large": {"args": ["--max-num-seqs", "64"]},
+            }
+        }
+    }
+    doc["ppu"]["default_features"] = ["budget"]
+    doc["presets"]["decode"] = {
+        "variants": ["default"],
+        "select": {"features": {"budget": False}},
+        "hardware_overrides": {
+            "zhenwu_810e": {
+                "tp": 1,
+                "select": {"features": {"budget": True}},
+            }
+        },
+        "variant_overrides": {
+            "default": {
+                "tp": 2,
+                "select": {"features": {"budget": "large"}},
+            }
+        },
+    }
+    path = tmp_path / "qwen.yaml"
+    _write_yaml(path, doc)
+    base = ppu_recipe.resolve_recipe(path, hardware="zhenwu_810e")
+    decode = ppu_recipe.resolve_recipe(path, hardware="zhenwu_810e", preset="decode")
+    assert base["preset"] is None and base["ppu_count"] == 1
+    assert _flag_values(base["flags"])["--max-num-seqs"] == "16"
+    assert decode["ppu_count"] == 2
+    assert _flag_values(decode["flags"])["--max-num-seqs"] == "64"
+    doc["ppu"]["default_features"] *= 2
+    with pytest.raises(ppu_recipe.ValidationError, match="default_features"):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+@pytest.mark.parametrize(
+    "tier,index,preset,error",
+    [
+        ("fast_sanity", None, [], "must be"),
+        ("fast_sanity", None, "base", "unknown preset"),
+        ("fast_sanity", None, "prefill", "targets hardware"),
+        ("model_sanity", 1, "unknown", "unknown preset"),
+        ("model_sanity", 2, "prefill", "targets hardware"),
+    ],
+)
+def test_policy_preset_diagnostic(tier, index, preset, error):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/qwen3.8-27b-810e.yaml")
+    policy["hardware"] = "zhenwu_m890"
+    policy["tiers"]["fast_sanity"].pop("preset")
+    for stage in policy["tiers"]["model_sanity"]["stages"]:
+        stage.pop("preset")
+    target = policy["tiers"][tier]
+    location = rf"policy.tiers.{tier}"
+    if index is not None:
+        target = target["stages"][index]
+        location += rf".stages\[{index}\]"
+    target["preset"] = preset
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=location + ".preset.*" + error
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_light_perf_preset_diagnostic():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/deepseek-v4.1-flash.yaml")
+    policy["tiers"]["light_perf"]["presets"][1] = "prefill"
+    policy["tiers"]["light_perf"].pop("group_by_topology", None)
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"tiers.light_perf.presets\[1\].*requires a vllm bench forward preset",
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_fast_probe_requires_runner_inputs():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    policy["tiers"]["fast_sanity"]["probe"].pop("prompt")
+    with pytest.raises(ppu_recipe.ValidationError, match="fast_sanity.probe.*prompt"):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_m890_policy_alias_keeps_the_decode_launch():
+    path = RECIPES_DIR / "deepseek-ai/DeepSeek-V4-Flash.yaml"
+    alias = ppu_recipe.resolve_recipe(path, preset="dp_ep_low_latency", base_env={})
+    decode = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    for key in ("argv", "server_env", "runtime_env", "topology", "enabled_features"):
+        assert alias[key] == decode[key], key
+    assert alias["preset"] != decode["preset"]
+
+
 def test_model_sanity_rejects_mismatched_stage_presets() -> None:
     pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
     pol["tiers"]["model_sanity"]["stages"][1]["preset"] = "decode"
