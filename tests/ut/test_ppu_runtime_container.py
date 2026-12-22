@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -61,23 +63,75 @@ def test_runtime_wrapper_keeps_dynamic_module_cache_writable(branch):
     assert '--env HF_MODULES_CACHE="${hf_modules_cache}"' in branch_body
 
 
-def test_runtime_wrapper_keeps_deep_gemm_cache_outside_the_container():
-    text = SCRIPT.read_text()
-    # Left to its default the cache lands under VLLM_CACHE_ROOT, i.e. in the
-    # container's writable layer, which docker rm discards -- every accuracy
-    # case then repeats the DeepGEMM JIT pass.
-    assert 'dg_cache_root=$(realpath "${dg_cache_path}")' in text
-    assert '[[ -d "${dg_cache_root}" ]]' in text
-    assert '--mount "type=bind,source=${dg_cache_root},target=${dg_cache_root}"' in text
-    # deep_gemm reads DG_JIT_CACHE_DIR; the SDK builds also honour the older
-    # DG_CACHE_DIR, so both names point at the same directory.
-    assert '--env DG_JIT_CACHE_DIR="${dg_cache_root}"' in text
-    assert '--env DG_CACHE_DIR="${dg_cache_root}"' in text
-    # One root serves every case: deep_gemm keys the cache by the toolchain
-    # that produced the binaries, so the wrapper must not invent a second level
-    # of its own on top of that.
-    assert "${image_id#sha256:}" not in text
-    assert "chmod 0777" not in text
+@pytest.mark.parametrize("matching_digest", [True, False])
+def test_runtime_wrapper_mounts_jit_cache_for_the_actual_image(
+    tmp_path, matching_digest
+):
+    image_id = "sha256:" + "1" * 64
+    digest = "@sha256:" + "2" * 64
+    image = "registry.example/team/runtime:stable"
+    cache = tmp_path / "nas override"
+    cache.mkdir()
+    hf = tmp_path / "hf"
+    model = hf / "hub/models--test--model"
+    (model / "refs").mkdir(parents=True)
+    (model / "refs/main").write_text("test-revision")
+    (model / "snapshots/test-revision").mkdir(parents=True)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    docker = tmp_path / "docker"
+    invocation = tmp_path / "create.json"
+    docker.write_text(
+        f"""#!{sys.executable}
+import json
+import sys
+from pathlib import Path
+a = sys.argv[1:]
+if a[0] == "create":
+    Path({str(invocation)!r}).write_text(json.dumps(a))
+elif a[:2] == ["image", "inspect"]:
+    if a[-1] == "{{{{.Id}}}}":
+        print({image_id!r})
+    elif a[2] == {image!r} or {matching_digest!r}:
+        print("registry.example/team/runtime" + {digest!r})
+"""
+    )
+    docker.chmod(0o755)
+    flock = tmp_path / "flock"
+    flock.write_text("#!/bin/sh\nexit 0\n")
+    flock.chmod(0o755)
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("PPU_CI_")
+    }
+    env.update(
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        PPU_CI_SOURCE_DIR=str(ROOT),
+        PPU_CI_SOURCE_SHA=subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+        ).strip(),
+        PPU_CI_ARTIFACT_DIR=str(tmp_path / "artifacts"),
+        PPU_CI_DEVICE_COUNT="1",
+        PPU_CI_REQUIRE_PR_ARTIFACT="false",
+        PPU_CI_WHEELS_DIR=str(wheels),
+        PPU_CI_RUNTIME_IMAGE=image,
+        PPU_CI_HF_HOME=str(hf),
+        PPU_CI_DG_CACHE_DIR=str(cache),
+        MODEL_ID="test/model",
+        RECIPE_PATH="recipe.yaml",
+        POLICY_PATH="policy.yaml",
+        TIER="fast_sanity",
+    )
+    subprocess.run(["bash", str(SCRIPT), "recipe-sanity"], env=env, check=True)
+    create = json.loads(invocation.read_text())
+    entrypoint = create[create.index("--entrypoint") + 1 :]
+    assert entrypoint[:3] == ["bash", image_id, "-ec"]
+    assert 'ppu_prepare_jit_caches "$2" "$3"' in entrypoint[3]
+    if matching_digest:
+        assert f"type=bind,source={cache.resolve()},target=/ppu-jit-cache" in create
+        assert entrypoint[-2:] == ["/ppu-jit-cache", digest]
+    else:
+        assert not any("target=/ppu-jit-cache" in arg for arg in create)
+        assert entrypoint[-2:] == ["", ""]
 
 
 @pytest.mark.parametrize("mode", ["pin-ut", "upstream-reuse"])
@@ -358,7 +412,8 @@ def test_runtime_container_mounts_trusted_ci_entrypoint_for_separate_target_sour
     assert 'container_ci_dir="/trusted-ci"' in text
     assert "target=/trusted-ci,readonly" in text
     assert "--env PPU_CI_SOURCE_ROOT=/source" in text
-    assert '"${container_ci_dir}/ppu_e2e_recipe_sanity.sh"' in text
+    assert 'exec bash "$1/ppu_e2e_recipe_sanity.sh"' in text
+    assert 'ppu-recipe "${container_ci_dir}"' in text
 
 
 def test_runtime_container_prebuilt_mode_guards_and_relaxed_wheels():

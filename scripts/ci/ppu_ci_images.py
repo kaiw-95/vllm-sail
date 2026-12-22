@@ -183,6 +183,29 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
         return digest
 
 
+def pin_runtime_image(image: str, pin: str = "") -> str:
+    """Pin the trusted workflow's selected ref, if the registry is reachable."""
+    image = validate_runtime_image(image)
+    if "@" in image:
+        return image
+    repo, tag = image.rsplit(":", 1)
+    ref_hash, _, digest = pin.partition("@")
+    if ref_hash == hashlib.sha256(image.encode()).hexdigest() and _DIGEST_RE.fullmatch(
+        digest
+    ):
+        return f"{repo}@{digest}"
+    try:
+        digest = resolve_manifest_digest(repo, tag)
+    except Exception:
+        print(
+            "::warning::Could not pin the selected runtime image. "
+            "The worker will use local JIT caches.",
+            file=sys.stderr,
+        )
+        return image
+    return f"{repo}@{digest}"
+
+
 def select_recipe_image(config: dict, environ=None) -> dict:
     """Select a digest, resolving mutable tags against the trusted repository.
 
@@ -266,6 +289,16 @@ def _main(argv=None) -> int:
         action="store_true",
         help="Append only an immutable image_digest for cross-job use",
     )
+    modes.add_argument(
+        "--pin-runtime-image",
+        action="store_true",
+        help="Attempt to pin the trusted PPU_CI_RUNTIME_IMAGE; append a masked image output",
+    )
+    modes.add_argument(
+        "--resolve-runtime-image-pin",
+        action="store_true",
+        help="Append the trusted config's reference hash and resolved digest for downstream jobs",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -291,8 +324,29 @@ def _main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.pin_runtime_image:
+        if args.github_output is None or args.github_env or args.print_runtime_image:
+            raise ValueError("Image selection requires only a step output file")
+        image = pin_runtime_image(
+            os.environ["PPU_CI_RUNTIME_IMAGE"],
+            os.environ.get("PPU_CI_RUNTIME_IMAGE_PIN", ""),
+        )
+        print(f"::add-mask::{image}", flush=True)
+        _append_kv(args.github_output, "image", image)
+        return 0
+
     with _stage("trusted-config"):
         config = load_ci_images(args.config)
+    if args.resolve_runtime_image_pin:
+        if args.github_output is None or args.github_env or args.print_runtime_image:
+            raise ValueError("Image selection requires only a step output file")
+        configured = config["runtime_image"]
+        resolved = pin_runtime_image(configured)
+        if "@" in resolved:
+            ref_hash = hashlib.sha256(configured.encode()).hexdigest()
+            digest = resolved.split("@", 1)[1]
+            _append_kv(args.github_output, "runtime_image_pin", f"{ref_hash}@{digest}")
+        return 0
     if args.recipe_image or args.resolve_image:
         if (
             args.github_output is None

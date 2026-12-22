@@ -171,6 +171,7 @@ def test_k8s_bisect_stages_fetched_objects_and_packs_only_result(tmp_path, case)
         "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
         "PPU_CI_HF_HOME": str(tmp_path),
         "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "PPU_CI_JIT_IMAGE_REF": "registry.example/team/runtime@sha256:" + "1" * 64,
         "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
         "TMPDIR": str(tmp_path),
     }
@@ -204,7 +205,9 @@ else:
     assert arg("--sail-root") == e["SAIL_ROOT"] and arg("--sail-wheels-dir") == e["SAIL_WHEELS_DIR"]
     assert e["CUDA_VISIBLE_DEVICES"] == "0" and e["NVIDIA_VISIBLE_DEVICES"] == "void"
     assert e["HF_HOME"] == e["PPU_CI_HF_HOME"] and e["HF_HUB_OFFLINE"] == e["TRANSFORMERS_OFFLINE"] == "1"
-    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == e["PPU_CI_DG_CACHE_DIR"]
+    cache = Path(e["PPU_CI_DG_CACHE_DIR"]) / "jit-cache-v1" / ("sha256-" + "1" * 64)
+    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == str(cache / "deepgemm")
+    assert e["TILELANG_CACHE_DIR"] == str(cache / "tilelang")
     out.write_text(json.dumps({"tested": arg("--candidate-sha")}))
 """)
     proc = subprocess.run(

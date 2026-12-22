@@ -447,6 +447,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert ppu["permissions"] == {"contents": "read", "actions": "read"}
     assert "secrets" not in ppu
     assert ppu["with"] == {
+        "runtime_image_pin": "${{ needs.validate.outputs.runtime_image_pin }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "skip_ppu": "${{ needs.validate.outputs.skip_ppu == 'true' }}",
         "existing_build_run_id": "${{ needs.validate.outputs.existing_build_run_id }}",
@@ -480,7 +481,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "changed_files",
             "upstream_reuse_only",
         )
-    }
+    } | {"runtime_image_pin": "${{ steps.runtime-image.outputs.runtime_image_pin }}"}
     report = jobs["report"]
     assert report["if"] == "always()"
     assert report["needs"] == ["validate", "cpu", "ppu"]
@@ -5975,6 +5976,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         trusted_files = ["scripts/ci/ppu_k8s_pod_entrypoint.sh"]
         if mode == "pin-ut":
             trusted_files.append("scripts/ci/ppu_recipe_retention.py")
+        if mode == "recipe-sanity":
+            trusted_files.insert(0, "scripts/ci/ppu_jit_cache.sh")
         assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
         assert trusted_checkout["with"]["persist-credentials"] is False
 
@@ -6024,7 +6027,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert job["strategy"]["fail-fast"] is False
         else:
             assert with_cfg["nnodes"] == 0
-            assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
+            image_step = "jit-image" if mode == "recipe-sanity" else "runtime-image"
+            assert with_cfg["image"] == "${{ steps." + image_step + ".outputs.image }}"
             assert int(with_cfg["execution_timeout_minutes"]) > 0
         if filename == "_ppu-recipe-fast-sanity.yaml":
             assert (
@@ -7101,6 +7105,29 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(
         if line.startswith("::add-mask::")
     }
     assert str(blocked_wheels) in fail_masked
+
+
+def test_jit_cache_workers_use_the_same_ref_for_execution_and_partitioning():
+    for filename, job, step_ids, image_step in [
+        ("_ppu-recipe-fast-sanity.yaml", "sanity", {"recipe"}, "jit-image"),
+        ("_ppu-recipe-model-sanity.yaml", "sanity", {"recipe"}, "runtime-image"),
+        ("upstream-canary.yaml", "ppu-probe-smoke", {"smoke", "bisect"}, "jit-image"),
+    ]:
+        steps = workflow(filename)["jobs"][job]["steps"]
+        workers = [step for step in steps if step.get("id") in step_ids]
+        assert len(workers) == len(step_ids)
+        for step in workers:
+            selection = "${{ steps." + image_step + ".outputs.image }}"
+            assert (
+                step["env"]["PPU_CI_JIT_IMAGE_REF"]
+                == step["with"]["image"]
+                == selection
+            )
+            assert "PPU_CI_MANIFEST_PULL_AUTH" not in step["env"]
+            assert (
+                "vllmci_dgcache" in step["with"]["host_volumes"]
+                or step["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+            )
 
 
 def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(

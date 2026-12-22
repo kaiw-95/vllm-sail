@@ -341,6 +341,9 @@ cleanup_and_pack() {
     local code=$?
     trap - EXIT
     set +e
+    if [[ -n "${PPU_CI_JIT_LOCAL_DIR:-}" ]]; then
+        rm -rf -- "${PPU_CI_JIT_LOCAL_DIR}"
+    fi
     local smoke_log="${SAIL_K8S_SMOKE_SERVE_LOG:-/tmp/vllm_serve.log}"
     if [[ "${mode}" == "model-test" && ! -e "${artifacts_dir}/serve.log" && -f "${smoke_log}" && ! -L "${smoke_log}" ]]; then
         cp "${smoke_log}" "${artifacts_dir}/serve.log" >/dev/null 2>&1 || true
@@ -443,9 +446,21 @@ PY
     fi
     exit "${code}"
 }
+PPU_CI_JIT_LOCAL_DIR=''
 trap cleanup_and_pack EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$mode" == recipe-sanity || "$mode" == ppu-probe-bisect ]]; then
+    # shellcheck source=scripts/ci/ppu_jit_cache.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/ppu_jit_cache.sh"
+    jit_image_ref="${PPU_CI_JIT_IMAGE_REF:-}"
+    jit_digest=''
+    if [[ "$jit_image_ref" =~ ^[^@[:space:]]+(@sha256:[0-9a-f]{64})$ ]]; then
+        jit_digest="${BASH_REMATCH[1]}"
+    fi
+    ppu_prepare_jit_caches "${PPU_CI_DG_CACHE_DIR:-$dg_cache_root}" "$jit_digest"
+fi
 
 verified_vllm_commit=$(tr -d '[:space:]' < "${source_dir}/.github/vllm-main-verified.commit")
 candidate_vllm_commit="${PPU_CI_CANDIDATE_UPSTREAM_COMMIT:-}"
@@ -573,7 +588,6 @@ fi
 
 prepare_recipe_environment() {
     dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
-    dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
     if [[ -n "${PPU_CI_RECIPE_HARDWARE:-}" ]]; then
         python -I -B - "${PPU_CI_RECIPE_HARDWARE}" <<'PY'
 import sys
@@ -588,9 +602,7 @@ PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
     [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
-    [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-    export DG_JIT_CACHE_DIR="${dg_cache_root}" DG_CACHE_DIR="${dg_cache_root}"
 }
 
 case "${mode}" in

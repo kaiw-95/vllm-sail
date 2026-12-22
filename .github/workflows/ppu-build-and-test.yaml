@@ -22,6 +22,10 @@ on:
         description: Unix timestamp when validated wheels became available
         value: ${{ jobs.build.outputs.ready_epoch || jobs.runtime-image.outputs.ready_epoch }}
     inputs:
+      runtime_image_pin:
+        description: Digest resolved by the trusted caller, bound to the selected runtime reference
+        type: string
+        default: ''
       pr_head_sha:
         description: Exact PR head SHA under test
         type: string
@@ -514,6 +518,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
+      runtime_image_pin: ${{ inputs.runtime_image_pin || '' }}
       pr_mode: true
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}

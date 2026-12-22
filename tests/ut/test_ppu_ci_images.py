@@ -17,6 +17,58 @@ BODY = b'{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json
 DIGEST = "sha256:" + hashlib.sha256(BODY).hexdigest()
 
 
+def test_pin_runtime_image_uses_final_manifest_for_moving_tag(monkeypatch, capsys):
+    tag = "candidate"
+    selected = f"{REPO}:{tag}"
+    digests = iter([DIGEST, "sha256:" + "c" * 64])
+
+    def resolve(repo, version):
+        assert (repo, version) == (REPO, tag)
+        digest = next(digests, None)
+        if digest is None:
+            raise URLError("registry unavailable")
+        return digest
+
+    monkeypatch.setattr(images, "resolve_manifest_digest", resolve)
+    assert images.pin_runtime_image(selected) == f"{REPO}@{DIGEST}"
+    assert images.pin_runtime_image(selected) == f"{REPO}@sha256:" + "c" * 64
+    assert images.pin_runtime_image(f"{REPO}@{DIGEST}") == f"{REPO}@{DIGEST}"
+    assert images.pin_runtime_image(selected) == selected
+    assert "will use local JIT caches" in capsys.readouterr().err
+
+
+def test_trusted_job_pin_binds_the_digest_to_the_selected_reference(
+    monkeypatch, tmp_path, capsys
+):
+    selected = CONFIG["runtime_image"]
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(CONFIG))
+    output = tmp_path / "output"
+    monkeypatch.setattr(images, "resolve_manifest_digest", lambda *_: DIGEST)
+    assert (
+        images.main(
+            [
+                "--config",
+                str(config),
+                "--resolve-runtime-image-pin",
+                "--github-output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    key, pin = output.read_text().strip().split("=", 1)
+    assert key == "runtime_image_pin"
+    assert pin == f"{hashlib.sha256(selected.encode()).hexdigest()}@{DIGEST}"
+    assert selected not in capsys.readouterr().out
+
+    new_digest = "sha256:" + "b" * 64
+    monkeypatch.setattr(images, "resolve_manifest_digest", lambda *_: new_digest)
+    assert images.pin_runtime_image(selected, pin) == f"{REPO}@{DIGEST}"
+    assert images.pin_runtime_image(f"{REPO}:override", pin) == f"{REPO}@{new_digest}"
+    assert images.pin_runtime_image(selected, pin[:-1]) == f"{REPO}@{new_digest}"
+
+
 @pytest.fixture(autouse=True)
 def isolate_image_environment(monkeypatch):
     for key in tuple(images.os.environ):
