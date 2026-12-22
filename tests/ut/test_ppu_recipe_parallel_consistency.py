@@ -264,7 +264,7 @@ def test_probe_bench_and_server_seed_are_independent(tmp_path):
         if stage["kind"] == "sanity":
             stage["probe"]["seed"] = 7
         elif stage["kind"] == "bench":
-            stage["concurrencies"] = [1]
+            stage["input"]["output_length"] += 1
     path.write_text(yaml.safe_dump(policy))
     _compare(("base", "decode"), left, _case(path, "model_sanity", 4, tmp_path))
 
