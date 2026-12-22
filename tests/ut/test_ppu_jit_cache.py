@@ -44,16 +44,27 @@ def test_cache_reuses_both_libraries_and_isolates_changed_digests(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(lambda _: _prepare(root, DIGEST)[0], range(2))
     base = root.resolve() / "jit-cache-v1" / ("sha256-" + "a" * 64)
-    assert first[:2] == second[:2] == (base / "deepgemm", base / "tilelang")
-    assert first[2] != second[2]
-    assert not first[2].exists() and not second[2].exists()
+    assert (
+        first
+        == second
+        == (
+            base / "deepgemm",
+            base / "tilelang",
+            base / "tilelang-tmp",
+        )
+    )
+    # Older TileLang releases publish from TILELANG_TMP_DIR using os.replace.
+    pending = first[2] / "staged-kernel"
+    pending.write_text("compiled")
+    pending.replace(first[1] / "kernel")
+    assert (second[1] / "kernel").read_text() == "compiled"
     for library in first[:2]:
         (library / "entry").touch()
     reused, _ = _prepare(root, DIGEST)
     changed, log = _prepare(root, "@sha256:" + "b" * 64)
     assert all((path / "entry").exists() for path in reused[:2])
     assert all(not (path / "entry").exists() for path in changed[:2])
-    assert set(reused[:2]).isdisjoint(changed[:2])
+    assert set(reused).isdisjoint(changed)
     assert "persistent" in log and str(root) not in log
     assert old.is_file()
 
