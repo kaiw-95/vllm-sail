@@ -145,38 +145,132 @@ class PPUPlatform(CudaPlatformBase):
         return index
 
     @classmethod
-    def device_count(cls) -> int:
+    def _visible_physical_ids(cls) -> list[int] | None:
         visible = os.environ.get(cls.device_control_env_var)
-        if visible == "" or (visible and visible.split(",")[0] == "-1"):
-            return 0
-        count = get_hgml().count()
         if visible is None:
-            return count
-        indices = set()
-        for entry in visible.split(","):
-            try:
-                index = cls.device_control_id_to_physical_device_id(entry)
-            except ValueError:
-                break
-            if index >= count:
-                break
-            if index in indices:
-                return 0
-            indices.add(index)
-        return len(indices)
+            return None
+        if not visible or visible.split(",", 1)[0] == "-1":
+            return []
+
+        entries = visible.split(",")
+        numeric = all(entry.isascii() and entry.isdecimal() for entry in entries)
+        uuids = all(
+            entry.startswith(("GPU-", "PPU-"))
+            and len(entry) > 4
+            and not any(char.isspace() for char in entry)
+            for entry in entries
+        )
+        if not (numeric or uuids):
+            raise ValueError(
+                f"Cannot resolve {cls.device_control_env_var}={visible!r} via HGML: "
+                "expected only ordinals or only UUIDs"
+            )
+        indices = [cls.device_control_id_to_physical_device_id(e) for e in entries]
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"Duplicate PPU devices in {cls.device_control_env_var}")
+        return indices
+
+    @classmethod
+    def _hgml_visible_ids(cls) -> range | list[int]:
+        indices = cls._visible_physical_ids()
+        if indices == []:
+            return indices
+        count = get_hgml().count()
+        if indices is None:
+            return range(count)
+        if max(indices) >= count:
+            raise ValueError(
+                f"{cls.device_control_env_var} references an ordinal outside "
+                f"HGML's {count} devices"
+            )
+        return indices
+
+    @classmethod
+    def device_count(cls) -> int:
+        if torch.cuda.is_initialized():
+            # Query the runtime count directly. Some Torch versions prefer
+            # a management-library probe even after initialization.
+            return torch._C._cuda_getDeviceCount()
+        try:
+            return len(cls._hgml_visible_ids())
+        except (HgmlError, ValueError) as exc:
+            raise RuntimeError(
+                f"Cannot determine visible PPU count before Torch initialization: {exc}"
+            ) from exc
+
+    @classmethod
+    def _logical_to_torch_device_id(
+        cls, device_id: int, assigned: list[int] | None
+    ) -> int:
+        if assigned is None:
+            return device_id
+        physical_id = assigned[device_id]
+        visible_ids = cls._visible_physical_ids()
+        if visible_ids is None:
+            return physical_id
+        if len(visible_ids) != cls.device_count() or physical_id not in visible_ids:
+            raise ValueError(
+                f"Cannot map assigned PPU {physical_id} to a Torch-visible ordinal "
+                f"using {cls.device_control_env_var}"
+            )
+        return visible_ids.index(physical_id)
 
     @classmethod
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
-        # Attention and kernel callers use a torch-visible ordinal.
         try:
-            index = cls.visible_device_id_to_physical_device_id(device_id)
+            if device_id < 0:
+                raise IndexError(f"Negative visible PPU ordinal {device_id}")
+            if torch.cuda.is_initialized():
+                if device_id >= cls.device_count():
+                    raise IndexError(f"PPU ordinal {device_id} is not visible to Torch")
+                return DeviceCapability(*torch.cuda.get_device_capability(device_id))
+            index = cls._hgml_visible_ids()[device_id]
             return DeviceCapability(*get_hgml().capability(index))
-        except (HgmlError, IndexError, ValueError):
+        except (RuntimeError, IndexError, ValueError) as exc:
+            logger.debug(
+                "Cannot query capability of visible PPU %s: %s", device_id, exc
+            )
             return None
 
     @classmethod
+    def _get_logical_device_property(cls, device_id: int, property_name: str):
+        from vllm.platforms.interface import get_assigned_physical_gpu_ids
+
+        if device_id < 0:
+            raise IndexError(f"Negative logical PPU ordinal {device_id}")
+        initialized = torch.cuda.is_initialized()
+        assigned = get_assigned_physical_gpu_ids()
+        try:
+            # Assigned IDs already identify a physical PPU, including devices
+            # outside this process's mask. Unassigned IDs follow Torch's
+            # visible ordering once the runtime has applied the mask.
+            if not initialized or assigned is not None:
+                if assigned is None and os.environ.get(cls.device_control_env_var):
+                    index = cls._hgml_visible_ids()[device_id]
+                else:
+                    index = cls.device_id_to_physical_device_id(device_id)
+                return getattr(get_hgml(), property_name)(index)
+        except (HgmlError, IndexError, ValueError) as exc:
+            if not initialized:
+                raise RuntimeError(
+                    f"Cannot query {property_name} of logical PPU {device_id} "
+                    f"before Torch initialization: {exc}"
+                ) from exc
+            logger.debug(
+                "HGML %s query for logical PPU %s failed: %s",
+                property_name,
+                device_id,
+                exc,
+            )
+
+        visible_id = cls._logical_to_torch_device_id(device_id, assigned)
+        if not 0 <= visible_id < cls.device_count():
+            raise IndexError(f"Logical PPU {device_id} is not visible to Torch")
+        return getattr(torch.cuda.get_device_properties(visible_id), property_name)
+
+    @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
-        return get_hgml().name(cls.device_id_to_physical_device_id(device_id))
+        return cls._get_logical_device_property(device_id, "name")
 
     @classmethod
     def get_device_uuid(cls, device_id: int = 0) -> str:
@@ -184,7 +278,7 @@ class PPUPlatform(CudaPlatformBase):
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        return get_hgml().total_memory(cls.device_id_to_physical_device_id(device_id))
+        return cls._get_logical_device_property(device_id, "total_memory")
 
     @classmethod
     def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
@@ -233,8 +327,10 @@ class PPUPlatform(CudaPlatformBase):
     def get_all_device_numa_nodes(cls) -> list[int] | None:
         try:
             nodes = []
-            for visible_id in range(cls.device_count()):
-                index = cls.visible_device_id_to_physical_device_id(visible_id)
+            indices = cls._hgml_visible_ids()
+            if torch.cuda.is_initialized() and len(indices) != cls.device_count():
+                return None
+            for index in indices:
                 node = cls._get_physical_device_numa_node(index)
                 if node is None:
                     return None

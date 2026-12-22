@@ -48,13 +48,27 @@ already-loaded aliases, including optional modules.
 `PPUPlatform` inherits vLLM's CUDA platform base and queries the SAIL SDK's
 `libhgml.so` for device properties, UUIDs and PCI addresses. Make the SDK library
 available on the dynamic loader's search path. SAIL initializes HGML on the
-first device query in each process. The platform retains CUDA dispatch and
-`CUDA_VISIBLE_DEVICES` semantics. Management indices are local to the devices
-exposed to the container, so use UUIDs or PCI addresses to correlate them with
-host devices.
+first device query in each process. The platform retains CUDA dispatch and uses
+`CUDA_VISIBLE_DEVICES` to describe process visibility. Management indices are
+local to the devices exposed to the container, so use UUIDs or PCI addresses to
+correlate them with host devices.
 
 Capability queries use Torch-visible ordinals. Device names, UUIDs, memory and
 per-device NUMA queries use vLLM logical IDs, including its assigned device map.
+Before Torch initializes the device runtime, name, memory, capability and count
+queries use HGML. Set `CUDA_VISIBLE_DEVICES` before runtime initialization.
+For early visibility queries, use a list of numeric device ordinals or a list
+of unique UUIDs. An empty mask or a leading `-1` exposes zero devices. Mixed,
+invalid or unresolvable masks raise a count error with the reason. If HGML
+cannot answer a query, capability is unavailable and required name, memory
+and count queries raise an error with the original cause.
+
+After initialization, the Torch runtime supplies the visible count, capability
+and properties of devices addressed by visible ordinals. When vLLM assigns
+physical IDs, SAIL can query name and memory through HGML for those devices,
+including devices outside the process's mask. A Torch fallback first maps the
+assigned device to a visible ordinal and reports an error if it cannot do so.
+
 When HGML cannot establish a CPU-bearing NUMA node, SAIL leaves automatic NUMA
 binding unavailable. CUDA-specific fast interconnect and confidential-computing
 capabilities are reported as unsupported on this path.

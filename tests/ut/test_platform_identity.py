@@ -75,6 +75,9 @@ def test_real_hisparse_admission_rejects_ppu_before_other_config_probes(
 def platform_classes(monkeypatch):
     cuda_enum = object()
 
+    def unexpected_torch_query(*args):
+        pytest.fail("A device query reached Torch before runtime initialization")
+
     class CudaPlatformBase:
         @classmethod
         def get_hisparse_backend_cls(cls):
@@ -93,15 +96,22 @@ def platform_classes(monkeypatch):
 
     modules = {
         "torch": types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                is_initialized=lambda: False,
+                get_device_capability=unexpected_torch_query,
+                get_device_properties=unexpected_torch_query,
+            ),
+            _C=types.SimpleNamespace(_cuda_getDeviceCount=unexpected_torch_query),
             backends=types.SimpleNamespace(
                 cuda=types.SimpleNamespace(enable_cudnn_sdp=lambda value: None)
-            )
+            ),
         ),
         "vllm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
         "vllm.platforms.cuda": types.SimpleNamespace(CudaPlatformBase=CudaPlatformBase),
         "vllm.platforms.interface": types.SimpleNamespace(
             DeviceCapability=lambda major, minor: (major, minor),
             PlatformEnum=types.SimpleNamespace(CUDA=cuda_enum),
+            get_assigned_physical_gpu_ids=lambda: None,
         ),
         "vllm.v1.attention.backends.registry": types.SimpleNamespace(
             AttentionBackendEnum=object
@@ -165,6 +175,11 @@ def test_hgml_queries_use_the_upstream_device_namespaces(
     platform, cuda_base = platform_classes
     interface = upstream_source_root / "vllm/platforms/interface.py"
     assigned = [1, 2]
+    monkeypatch.setattr(
+        sys.modules["vllm.platforms.interface"],
+        "get_assigned_physical_gpu_ids",
+        lambda: assigned,
+    )
     for method in (
         "device_id_to_physical_device_id",
         "visible_device_id_to_physical_device_id",
@@ -194,14 +209,129 @@ def test_hgml_queries_use_the_upstream_device_namespaces(
         def name(self, index):
             return f"PPU {index}"
 
+        def total_memory(self, index):
+            return 1024 * (index + 1)
+
     monkeypatch.setattr(hgml, "_instance", Devices())
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-2,1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-2,GPU-1")
     # DeviceCapability is replaced by a tuple-like stand-in in the fixture.
     assert platform.device_count() == 2
     assert platform.logical_device_id_to_visible_device_id(0) == 1
     assert platform.get_device_capability(0) == (8, 2)
     assert platform.get_device_name(0) == "PPU 1"
+    assert platform.get_device_total_memory(0) == 2048
     assert platform.get_device_uuid(0) == "GPU-1"
+
+    # The assigned physical device 1 is Torch-visible ordinal 1 in mask 2,1.
+    # This must also work when HGML itself cannot load.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,1")
+    assert platform.device_count() == 2
+    assert platform.get_device_capability(1) == (8, 1)
+    _enable_torch(monkeypatch, count=2)
+    _fail_hgml(monkeypatch)
+    assert platform.device_count() == 2
+    assert platform.get_device_capability(0) == (9, 0)
+    assert platform.get_device_name(0) == "Torch device 1"
+    assert platform.get_device_total_memory(1) == 4096
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-2,1")
+    with pytest.raises(ValueError, match="expected only ordinals or only UUIDs"):
+        platform.get_device_name(0)
+
+
+def _enable_torch(monkeypatch, count):
+    torch = sys.modules["torch"]
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", lambda: count)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (9, i))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda i: types.SimpleNamespace(
+            name=f"Torch device {i}", total_memory=4096 * (i + 1)
+        ),
+    )
+
+
+def _fail_hgml(monkeypatch):
+    def fail(*args):
+        raise OSError("fixture HGML load failure")
+
+    monkeypatch.setattr(hgml, "_instance", None)
+    monkeypatch.setattr(hgml.C, "CDLL", fail)
+
+
+def test_hgml_failure_defers_torch_queries_until_initialized(
+    platform_classes, monkeypatch, caplog
+):
+    platform, _ = platform_classes
+    _fail_hgml(monkeypatch)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    with pytest.raises(RuntimeError, match="fixture HGML load failure") as error:
+        platform.device_count()
+    assert isinstance(error.value.__cause__, hgml.HgmlError)
+    for query in (platform.get_device_name, platform.get_device_total_memory):
+        with pytest.raises(RuntimeError, match="fixture HGML load failure"):
+            query()
+    with caplog.at_level(logging.DEBUG):
+        assert platform.get_device_capability() is None
+    assert "fixture HGML load failure" in caplog.text
+
+    _enable_torch(monkeypatch, count=1)
+    assert platform.device_count() == 1
+    assert platform.get_device_capability() == (9, 0)
+    assert platform.get_device_name() == "Torch device 0"
+    assert platform.get_device_total_memory() == 4096
+    assert platform.get_device_capability(1) is None
+    assert platform.get_device_capability(-1) is None
+    with pytest.raises(IndexError, match="not visible"):
+        platform.get_device_total_memory(1)
+
+
+@pytest.mark.parametrize(
+    ("mask", "reason"),
+    [
+        ("GPU-2,1", "expected only ordinals or only UUIDs"),
+        ("1,garbage", "expected only ordinals or only UUIDs"),
+        ("0,0", "Duplicate PPU devices"),
+        ("0,3", "outside HGML"),
+        ("GPU-unknown", "Expected one HGML match"),
+    ],
+)
+def test_ambiguous_visibility_requires_an_initialized_runtime(
+    platform_classes, monkeypatch, mask, reason
+):
+    platform, _ = platform_classes
+    devices = types.SimpleNamespace(count=lambda: 3, uuid=lambda i: f"GPU-{i}")
+    devices.index_by_uuid = types.MethodType(hgml.Hgml.index_by_uuid, devices)
+    monkeypatch.setattr(hgml, "_instance", devices)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    with pytest.raises(RuntimeError, match=reason):
+        platform.device_count()
+    assert platform.get_device_capability(0) is None
+    _enable_torch(monkeypatch, count=1)
+    assert platform.device_count() == 1
+    assert platform.get_device_capability(0) == (9, 0)
+    assert platform.get_device_name() == "Torch device 0"
+
+
+@pytest.mark.parametrize("mask", ["", "-1", "-1,2"])
+def test_empty_visibility_does_not_open_hgml(platform_classes, monkeypatch, mask):
+    platform, _ = platform_classes
+    _fail_hgml(monkeypatch)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    assert platform.device_count() == 0
+    assert platform.get_device_capability() is None
+
+
+def test_unmasked_hgml_count_is_not_cached_across_initialization(
+    platform_classes, monkeypatch
+):
+    platform, _ = platform_classes
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(hgml, "_instance", types.SimpleNamespace(count=lambda: 3))
+    assert platform.device_count() == 3
+    _enable_torch(monkeypatch, count=2)
+    assert platform.device_count() == 2
 
 
 @pytest.mark.parametrize(
