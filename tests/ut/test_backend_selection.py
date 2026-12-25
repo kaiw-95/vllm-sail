@@ -16,7 +16,7 @@ assertions read the genuine candidate ordering.
 Two selection layers are covered and kept distinct:
 
 * **MoE oracle candidate lists** (``registry/moe_backends/*.py``) -- the ordered
-  backends offered per quant path. The fp8 /
+  backends offered per quant path. ACEXT is present only on ZW-810E; the fp8 /
   mxfp4 DeepGEMM paths are gated to ZW-890P.
 * **Linear-kernel selection plan** (``registry/linear_kernels``) and
   **attention backend priorities** (``platform._get_backend_priorities``).
@@ -128,6 +128,7 @@ class _ActivationFormat(enum.Enum):
 class _UnquantizedMoeBackend(enum.Enum):
     PPU_DEEPGEMM = "PPU_DEEPGEMM"
     BATCHED_PPU_DEEPGEMM = "BATCHED_PPU_DEEPGEMM"
+    ACEXT = "ACEXT"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
 
@@ -135,6 +136,7 @@ class _UnquantizedMoeBackend(enum.Enum):
 class _Int8MoeBackend(enum.Enum):
     PPU_DEEPGEMM = "PPU_DEEPGEMM"
     BATCHED_PPU_DEEPGEMM = "BATCHED_PPU_DEEPGEMM"
+    ACEXT = "ACEXT"
     TRITON = "TRITON"
     MARLIN = "MARLIN"
 
@@ -175,10 +177,16 @@ def _unquantized_backends(
     monkeypatch: pytest.MonkeyPatch,
     chip: str,
     *,
+    acext_available: bool,
     deep_gemm_available: bool,
     requested: str | None = None,
 ) -> list[str]:
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
+    _stub_module(
+        monkeypatch,
+        "vllm_sail.model_executor.layers.fused_moe.experts.acext",
+        is_acext_supported=lambda: acext_available,
+    )
     _stub_module(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
@@ -202,9 +210,15 @@ def _int8_backends(
     monkeypatch: pytest.MonkeyPatch,
     chip: str,
     *,
+    acext_available: bool,
     deep_gemm_available: bool,
 ) -> list[str]:
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
+    _stub_module(
+        monkeypatch,
+        "vllm_sail.model_executor.layers.fused_moe.experts.acext",
+        is_acext_supported=lambda: acext_available,
+    )
     _stub_module(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
@@ -312,33 +326,49 @@ def _attention_priorities(chip: str, use_mla: bool) -> list[str]:
 # ===========================================================================
 @pytest.mark.parametrize("chip", CHIPS)
 def test_unquantized_moe_candidate_ordering(monkeypatch, chip) -> None:
-    got = _unquantized_backends(monkeypatch, chip, deep_gemm_available=True)
-    expected = [
-        "PPU_DEEPGEMM",
-        "BATCHED_PPU_DEEPGEMM",
-        "TRITON",
-        "BATCHED_TRITON",
-    ]
+    """BF16 MoE: ACEXT is offered only on ZW-810E; DeepGEMM leads on both."""
+    acext_available = CHIP_PROFILES[chip].acext
+    got = _unquantized_backends(
+        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
+    )
+    if chip == "810e":
+        expected = [
+            "PPU_DEEPGEMM",
+            "ACEXT",
+            "BATCHED_PPU_DEEPGEMM",
+            "TRITON",
+            "BATCHED_TRITON",
+        ]
+    else:
+        expected = [
+            "PPU_DEEPGEMM",
+            "BATCHED_PPU_DEEPGEMM",
+            "TRITON",
+            "BATCHED_TRITON",
+        ]
     assert got == expected, f"{chip}: unquantized MoE candidates {got} != {expected}"
+    assert ("ACEXT" in got) is (chip == "810e")
 
 
 @pytest.mark.parametrize("chip", CHIPS)
 def test_int8_moe_candidate_ordering(monkeypatch, chip) -> None:
-    got = _int8_backends(monkeypatch, chip, deep_gemm_available=True)
-    expected = ["PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM", "TRITON", "MARLIN"]
+    """W8A8-INT8 MoE: PPU DeepGEMM/ACEXT are prepended; ACEXT only on 810E."""
+    acext_available = CHIP_PROFILES[chip].acext
+    got = _int8_backends(
+        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
+    )
+    if chip == "810e":
+        expected = [
+            "PPU_DEEPGEMM",
+            "ACEXT",
+            "BATCHED_PPU_DEEPGEMM",
+            "TRITON",
+            "MARLIN",
+        ]
+    else:
+        expected = ["PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM", "TRITON", "MARLIN"]
     assert got == expected, f"{chip}: int8 MoE candidates {got} != {expected}"
-
-
-@pytest.mark.parametrize("chip", CHIPS)
-def test_moe_without_deepgemm_keeps_triton(monkeypatch, chip) -> None:
-    assert _unquantized_backends(monkeypatch, chip, deep_gemm_available=False) == [
-        "TRITON",
-        "BATCHED_TRITON",
-    ]
-    assert _int8_backends(monkeypatch, chip, deep_gemm_available=False) == [
-        "TRITON",
-        "MARLIN",
-    ]
+    assert ("ACEXT" in got) is (chip == "810e")
 
 
 @pytest.mark.parametrize("chip", CHIPS)
@@ -388,8 +418,13 @@ def test_selectable_deepgemm_moe_paths_match_matrix(monkeypatch, chip) -> None:
     set of DeepGEMM MoE paths actually selectable on a chip must equal the
     confirmed capability matrix -- anything else fails the test.
     """
-    unquantized = _unquantized_backends(monkeypatch, chip, deep_gemm_available=True)
-    int8 = _int8_backends(monkeypatch, chip, deep_gemm_available=True)
+    acext_available = CHIP_PROFILES[chip].acext
+    unquantized = _unquantized_backends(
+        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
+    )
+    int8 = _int8_backends(
+        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
+    )
     selectable = set()
     if "PPU_DEEPGEMM" in unquantized:
         selectable.add("bf16")

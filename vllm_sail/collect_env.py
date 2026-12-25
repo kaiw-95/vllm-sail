@@ -17,6 +17,7 @@ from vllm_sail import envs
 from vllm_sail.version import __version__
 
 SDK_PACKAGES = (
+    "acext",
     "deep_gemm",
     "tokenspeed_mla",
     "flash_attn",

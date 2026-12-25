@@ -9,7 +9,7 @@ operator                   chips       marker
 =========================  ==========  =======================
 bf16 dense / grouped       810E, 890P  ``ppu``
 w8a8-int8 DeepGEMM         810E, 890P  ``ppu``
-mixed_precision_w4 MoE     810E only   ``cap80``
+w8a8-int8 ACEXT            810E only   ``cap80``
 w8a8-fp8 (channel/block)   890P only   ``cap89``
 mxfp4 grouped              890P only   ``cap89``
 =========================  ==========  =======================
@@ -201,9 +201,15 @@ def test_bf16_dense_linear_rejects_non_2d_weight(monkeypatch):
 # w8a8 int8
 # ---------------------------------------------------------------------------
 
+_INT8_BACKENDS = [
+    pytest.param("deepgemm", id="int8-deepgemm"),
+    pytest.param("acext", marks=pytest.mark.cap80, id="int8-acext"),
+]
 
+
+@pytest.mark.parametrize("backend", _INT8_BACKENDS)
 @pytest.mark.parametrize(("m", "n", "k"), DENSE_SHAPES[:4])
-def test_w8a8_int8_dense_matmul(m, n, k):
+def test_w8a8_int8_dense_matmul(backend, m, n, k):
     """Registered ``w8a8_int8_matmul_*`` ops against a dequantized fp32 golden."""
     x = _randn(m, k, seed=21)
     w = (_randn(n, k, seed=22) * 0.05).to(torch.float32)
@@ -212,14 +218,40 @@ def test_w8a8_int8_dense_matmul(m, n, k):
     x_q, w_q = x_q.cuda(), w_q.cuda()
     x_s, w_s = x_s.cuda(), w_s.cuda()
 
-    out = torch.ops.vllm.w8a8_int8_matmul_deepgemm(
-        x_q, w_q, scale_x=x_s, scale_w=w_s, out_dtype=torch.bfloat16
-    )
+    if backend == "deepgemm":
+        out = torch.ops.vllm.w8a8_int8_matmul_deepgemm(
+            x_q, w_q, scale_x=x_s, scale_w=w_s, out_dtype=torch.bfloat16
+        )
+    else:
+        out = torch.ops.vllm.w8a8_int8_matmul_acext(
+            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=torch.bfloat16, bias=None
+        )
     torch.cuda.synchronize()
 
     expected = ref.ref_gemm(ref.dequant_int8(x_q, x_s), ref.dequant_int8(w_q, w_s))
     assert out.shape == (m, n) and out.dtype == torch.bfloat16
     ref.assert_close(out, expected, "int8")
+
+
+@pytest.mark.parametrize(("m", "n", "k"), DENSE_SHAPES[:3])
+def test_w8a8_int8_backend_parity(m, n, k):
+    """DeepGEMM and ACEXT must agree on 810E, where both int8 paths exist."""
+    if not current_platform.is_device_capability((8, 0)):
+        pytest.skip("ACEXT int8 GEMM only ships on ZW-810E (8,0)")
+    x = _randn(m, k, seed=23)
+    w = (_randn(n, k, seed=24) * 0.05).to(torch.float32)
+    x_q, x_s = ref.quant_per_token_int8(x)
+    w_q, w_s = ref.quant_per_channel_int8(w, dim=0)
+    x_q, w_q, x_s, w_s = x_q.cuda(), w_q.cuda(), x_s.cuda(), w_s.cuda()
+
+    deepgemm = torch.ops.vllm.w8a8_int8_matmul_deepgemm(
+        x_q, w_q, scale_x=x_s, scale_w=w_s, out_dtype=torch.bfloat16
+    )
+    acext = torch.ops.vllm.w8a8_int8_matmul_acext(
+        x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=torch.bfloat16, bias=None
+    )
+    torch.cuda.synchronize()
+    ref.assert_close(acext, deepgemm, "int8")
 
 
 def _int8_layer(w_q: torch.Tensor, w_s: torch.Tensor) -> torch.nn.Module:
@@ -238,7 +270,7 @@ def _int8_layer(w_q: torch.Tensor, w_s: torch.Tensor) -> torch.nn.Module:
     return layer
 
 
-@pytest.mark.parametrize("backend", ["deepgemm", "triton"])
+@pytest.mark.parametrize("backend", ["deepgemm", "acext", "triton"])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_w8a8_int8_scaled_mm_backend_forcing(backend, with_bias, monkeypatch):
     """``VLLM_SAIL_DENSE_BACKEND`` selects the int8 ScaledMM implementation.
@@ -247,10 +279,13 @@ def test_w8a8_int8_scaled_mm_backend_forcing(backend, with_bias, monkeypatch):
     the documented environment switch and the resulting ``apply_weights``
     output is compared against the same fp32 golden.
 
-    DeepGEMM adds bias after GEMM. Triton fuses it in the epilogue.
+    Biased layers requested with DeepGEMM must fall back to Triton, which fuses
+    bias in its epilogue, without reaching an excluded CUTLASS op.
     """
     from vllm.model_executor.kernels.linear import init_int8_linear_kernel
 
+    if backend == "acext" and not current_platform.is_device_capability((8, 0)):
+        pytest.skip("ACEXT int8 GEMM only ships on ZW-810E (8,0)")
     monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", backend)
     monkeypatch.setenv("VLLM_SAIL_USE_TRITON_INT8_QUANT", "1")
 
@@ -268,6 +303,7 @@ def test_w8a8_int8_scaled_mm_backend_forcing(backend, with_bias, monkeypatch):
     )
     kernel.process_weights_after_loading(layer)
     assert kernel.use_deepgemm_int8_gemm is (backend == "deepgemm")
+    assert kernel.use_acext_int8_gemm is (backend == "acext")
     assert kernel.weight_RowMajor is (backend != "triton")
 
     bias = _randn(n, seed=28) if with_bias else None
@@ -310,9 +346,6 @@ def test_w8a8_int8_scaled_mm_backend_forcing(backend, with_bias, monkeypatch):
         ref.dequant_int8(w_q.cuda(), w_s.cuda()),
     )
     if bias is not None:
-        if backend == "deepgemm":
-            # DeepGEMM writes BF16 before the separate bias addition.
-            expected = expected.bfloat16().float()
         expected = expected + bias.float()
     assert out.shape == (m, n) and out.dtype == torch.bfloat16
     ref.assert_close(out, expected, "int8")
@@ -388,6 +421,7 @@ def test_mixed_precision_w4_moe(monkeypatch):
                 enable_eplb=False,
             ),
             in_dtype=torch.bfloat16,
+            moe_backend="ppu_deep_gemm",
         )
         method = W4AInt8MoEMethod(MixedPrecisionW4Config(), moe)
         layer = torch.nn.Module()
@@ -416,6 +450,7 @@ def test_mixed_precision_w4_moe(monkeypatch):
         routing = torch.tensor([[0.25, 0.75]] * 4, dtype=torch.float32)
         expected = ref.ref_moe(x, *weights, routing, ids)
         method.process_weights_after_loading(layer)
+        assert method.supports_internal_mk
         actual = method.apply(layer, x, routing, ids, None, None)
         assert actual.shape == expected.shape and actual.dtype == torch.bfloat16
         assert ((actual.float() - expected).norm() / expected.norm()).item() < 0.05

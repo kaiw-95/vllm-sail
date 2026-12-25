@@ -60,13 +60,16 @@ An explicit choice still requires the corresponding library, device support and
 compatible tensor layout. Avoid setting overlapping backend controls while
 diagnosing a selection issue.
 
-Remove legacy `acext` values from `VLLM_SAIL_DENSE_BACKEND` and
-`VLLM_SAIL_MOE_BACKEND`, including their `VLLM_PPU_*` aliases. Remove
-`--moe-backend ppu_acext` to restore automatic selection.
+For `mixed_precision_w4` checkpoints, use `--moe-backend ppu_deep_gemm` to
+request the experimental packed INT4 DeepGEMM expert path. It requires Zhenwu
+810E, BF16, DP=EP=1, standard SiLU experts without bias or LoRA, both local GEMM
+K dimensions divisible by 32, and a SAIL DeepGEMM build with packed INT4 support.
+Automatic selection for these checkpoints uses ACEXT.
 
-Symmetric INT8 dense layers use DeepGEMM for eligible BF16 outputs and add
-bias after the GEMM. Other shapes and FP16 outputs use Triton, which fuses
-bias. Set `VLLM_SAIL_DENSE_BACKEND=triton` to force this path. Triton
+INT8 dense `deepgemm` is used for BF16 output without bias. Layers with bias
+use ACEXT when selected and available, otherwise Triton fuses bias in its GEMM.
+Symmetric INT8 dense layers fall back to Triton when neither DeepGEMM nor ACEXT
+is selected; `VLLM_SAIL_DENSE_BACKEND=triton` selects that path directly. Triton
 input quantization is controlled separately by `VLLM_SAIL_USE_TRITON_INT8_QUANT`.
 Asymmetric INT8 activation quantization still requires the unsupported CUTLASS
 zero-point path.

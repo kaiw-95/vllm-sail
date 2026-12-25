@@ -6,7 +6,7 @@
 The shared profile hook covers both MLA and direct calls from subclasses.
 The copied forward body resolves FP8 bounds on older providers.
 vLLM 0.30 centralizes projection input casting in a helper; patching that helper
-keeps floating activations for the INT8 linear kernel across all prefill paths.
+keeps floating activations for ACEXT across all prefill paths.
 """
 
 from __future__ import annotations
@@ -378,7 +378,7 @@ _upstream_kv_b_proj_input_dtype = _mla_attention._get_kv_b_proj_input_dtype
 @patch(
     _MODULE,
     "_get_kv_b_proj_input_dtype",
-    reason="The SAIL INT8 linear kernel quantizes floating activations internally for INT8 kv_b_proj weights.",
+    reason="SAIL ACEXT quantizes floating activations internally for INT8 kv_b_proj weights.",
     remove_when="The upstream input-dtype helper recognizes SAIL INT8 linear kernels.",
 )
 def _get_kv_b_proj_input_dtype(kv_b_proj, use_fp8_prefill):
