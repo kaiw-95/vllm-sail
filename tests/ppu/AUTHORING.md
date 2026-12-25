@@ -200,8 +200,9 @@ in that order. Policy runtime switches are applied last.
   `json_args`. Each layer removes bare flag names, applies `tp`, deep-merges
   `json_args` (for example `--kernel-config`), then applies `args`. Later flags
   replace earlier values, including entire JSON values and inverse booleans.
-  Choose either `tp` or `--tensor-parallel-size` in a given layer. Environment
-  keys merge individually. A new topology replaces the entire previous one.
+  Declare TP at most once per layer, using `tp` or `--tensor-parallel-size`.
+  Environment keys merge individually. A new topology replaces the entire
+  previous one.
 - List each `ppu.default_features` name once. The same preset precedence
   applies to `select.features` before applying
   the selected feature arguments. `false` disables a feature. `true` enables it
@@ -277,7 +278,10 @@ up stages by `kind`.
 - `sanity` sends `probe.prompt`. Specify `expected_substring` to check the
   answer, and optional `seed`, `temperature` and `max_tokens` for generation.
 - `evalscope` requires a versioned dataset such as `gsm8k@2026-11`, an integer
-  `seed`, a positive integer `eval_batch_size` and a `generation` mapping.
+  `seed`, a positive integer `eval_batch_size` and a non-empty `generation`
+  mapping. Supported sampling keys are `temperature`, `top_p`, `top_k`,
+  `min_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`
+  and `repetition_penalty`.
   Omit `limit` or use `null` for the full dataset. A positive limit is for
   diagnostics.
 - `bench` runs `vllm_bench` with `client_random` input. Set positive integer
@@ -287,8 +291,10 @@ up stages by `kind`.
   optional `input.range_ratio` defaults to zero and must be in `[0, 1)`.
 
 Policies sharing a `golden_model_key` on one board family must use the same
-main model checkpoint, GSM8K dataset version, sample selection, evaluation
-seed, batch size, generation settings and accuracy gate. Device count,
+main model checkpoint and effective `--revision`, GSM8K dataset version,
+sample selection, evaluation seed, batch size, generation settings and
+accuracy gate. The evaluation seed is the one on the `evalscope` stage.
+The probe and server have independent seeds. Device count,
 parallelism, MTP or other speculative decoding, KV cache settings and graph
 capture settings can vary across valid deployments. The golden's `serving`
 block records the original run. Use separate goldens for different board

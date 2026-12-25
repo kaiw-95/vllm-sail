@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
@@ -4288,7 +4288,13 @@ def _validate_flag_list(
     raw = _check_str_list(tokens, context=context)
     parsed_entries = _parse_flag_entries(raw)
     _reject_dotted_cli_flags(parsed_entries, context=context)
+    if sum(flag == "--tensor-parallel-size" for flag, _, _ in parsed_entries) > 1:
+        raise ValidationError(
+            f"{context}: duplicate --tensor-parallel-size in one layer"
+        )
     for flag, val, _ in parsed_entries:
+        if flag == "--revision" and (val is None or not val.strip()):
+            raise ValidationError(f"{context}: --revision requires a non-empty value")
         if not allow_policy_flags and flag in FORBIDDEN_RECIPE_FLAGS:
             raise ValidationError(
                 f"{context}: policy/runtime flag {flag!r} must not be hardcoded in recipe"
@@ -5403,6 +5409,14 @@ def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None
 
 
 _COUNT_MAPS = ("request_count_by_concurrency", "warmup_count_by_concurrency")
+_SAMPLING_BOUNDS = {
+    "temperature": (0, 2),
+    "top_p": (0, 1),
+    "min_p": (0, 1),
+    "presence_penalty": (-2, 2),
+    "frequency_penalty": (-2, 2),
+    "repetition_penalty": (0, math.inf),
+}
 _MODEL_SANITY_FIELDS = {
     "sanity": {"probe"},
     "evalscope": {"dataset", "limit", "seed", "eval_batch_size", "generation"},
@@ -5422,14 +5436,7 @@ def _validate_sampling(config: dict[str, Any], context: str) -> None:
         raise ValidationError(f"{context}.seed must be an integer")
     if "top_k" in config and (type(config["top_k"]) is not int or config["top_k"] < -1):
         raise ValidationError(f"{context}.top_k must be an integer >= -1")
-    for key, low, high in (
-        ("temperature", 0, 2),
-        ("top_p", 0, 1),
-        ("min_p", 0, 1),
-        ("presence_penalty", -2, 2),
-        ("frequency_penalty", -2, 2),
-        ("repetition_penalty", 0, math.inf),
-    ):
+    for key, (low, high) in _SAMPLING_BOUNDS.items():
         if key not in config:
             continue
         value = config[key]
@@ -5469,8 +5476,11 @@ def _validate_model_sanity_stage(stage: dict[str, Any], context: str) -> None:
         generation = stage.get("generation")
         if not isinstance(generation, dict) or not generation:
             raise ValidationError(f"{context}.generation must be a non-empty mapping")
-        if not all(isinstance(key, str) for key in generation):
-            raise ValidationError(f"{context}.generation keys must be strings")
+        _check_keys(
+            generation,
+            allowed={"seed", "max_tokens", "top_k", *_SAMPLING_BOUNDS},
+            context=f"{context}.generation",
+        )
         _validate_sampling(generation, f"{context}.generation")
     else:
         if stage.get("engine", "vllm_bench") != "vllm_bench":
@@ -5583,13 +5593,57 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
             names.add(name)
 
 
+class _ModelSanityContract(NamedTuple):
+    location: str
+    hardware: str
+    model_key: str
+    fields: dict[str, Any]
+
+    def check_against(self, first: _ModelSanityContract) -> None:
+        for field, value in self.fields.items():
+            if value != first.fields[field]:
+                raise ValidationError(
+                    f"{self.location}: {field} differs from {first.location} "
+                    f"for shared golden {self.model_key!r} on {self.hardware}"
+                )
+
+
+def _model_sanity_contract(
+    location: str,
+    resolved: dict[str, Any],
+    stage: dict[str, Any],
+    dataset: dict[str, Any],
+    gate: dict[str, Any],
+) -> _ModelSanityContract:
+    # The server seed, draft weights and deployment shape can differ.
+    flags = _parse_flag_entries(resolved["flags"])
+    return _ModelSanityContract(
+        location,
+        resolved["hardware"],
+        resolved["golden_model_key"],
+        {
+            "hf_model_id": resolved["hf_model_id"],
+            "resolved_model": resolved["resolved_model"],
+            "--revision": _flag_value(flags, "--revision"),
+            "dataset": stage["dataset"],
+            "limit": stage.get("limit") or dataset.get("num_expected"),
+            "seed": stage["seed"],
+            "eval_batch_size": stage["eval_batch_size"],
+            "generation": stage["generation"],
+            "accuracy_gate.method": gate.get("method"),
+            "accuracy_gate.golden_band_abs": gate.get("golden_band_abs"),
+        },
+    )
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
     context: str,
     base_dir: Path = REPO_ROOT,
-) -> None:
-    """Validate structure, cache guardrails, and redaction for ``ppu-test-policy/v1``."""
+) -> _ModelSanityContract | None:
+    """Validate a policy and return its resolved Model Sanity inputs, if any."""
+    contract = None
     _check_keys(
         policy,
         allowed={
@@ -5700,13 +5754,9 @@ def validate_policy_structure(
         except ValidationError as exc:
             raise ValidationError(f"{location}={preset!r}: {exc}") from exc
 
-    tiers = policy.get("tiers", {})
-    if tiers:
-        _check_keys(
-            tiers,
-            allowed=POLICY_TIERS,
-            context=f"{context}.tiers",
-        )
+    tiers = _check_keys(
+        policy.get("tiers", {}), allowed=POLICY_TIERS, context=f"{context}.tiers"
+    )
     if tiers:
         if "light_perf" in tiers:
             light_perf_context = f"{context}.tiers.light_perf"
@@ -5934,6 +5984,14 @@ def validate_policy_structure(
                         raise ValidationError(
                             f"{context}: dataset {dataset_ref} version mismatch in {ds_path}"
                         )
+                    if resolved is not None:
+                        contract = _model_sanity_contract(
+                            stage_context,
+                            resolved,
+                            stage,
+                            ds_doc,
+                            policy.get("accuracy_gate", {}),
+                        )
             missing_kinds = sorted(_MODEL_SANITY_FIELDS.keys() - seen_kinds)
             if missing_kinds:
                 raise ValidationError(
@@ -5949,6 +6007,7 @@ def validate_policy_structure(
         findings = _scan_text(s, context=loc, allow_loopback=False)
         if findings:
             raise ValidationError("; ".join(findings))
+    return contract
 
 
 def _build_vllm_serve_parser() -> argparse.ArgumentParser:
@@ -6306,21 +6365,17 @@ def _accuracy_gate():
     return importlib.import_module("tests.e2e.models._accuracy_gate")
 
 
+_GOLDEN_CHIPS = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}
+
+
 def _accuracy_golden_path(model_key: str, hardware: str) -> Path:
-    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[hardware]
-    filename = _accuracy_gate().golden_filename(model_key, chip)
+    filename = _accuracy_gate().golden_filename(model_key, _GOLDEN_CHIPS[hardware])
     return REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / filename
 
 
-def _validate_policy_golden(policy: dict[str, Any], path: Path) -> None:
-    if "model_sanity" not in policy.get("tiers", {}) or "recipe" not in policy:
-        return
-    recipe = _load_yaml(REPO_ROOT / policy["recipe"])
-    variant = recipe["variants"][policy.get("variant", "default")]
-    identity = _effective_variant_identity(recipe["ppu"], recipe["model"], variant)
-    golden_path = _accuracy_golden_path(
-        identity["golden_model_key"], policy["hardware"]
-    )
+def _validate_policy_golden(contract: _ModelSanityContract) -> None:
+    path = contract.location
+    golden_path = _accuracy_golden_path(contract.model_key, contract.hardware)
     if not golden_path.is_file():
         # The runner can collect a pending-review candidate on the first run.
         return
@@ -6331,12 +6386,22 @@ def _validate_policy_golden(policy: dict[str, Any], path: Path) -> None:
         raise ValidationError(f"{path}: cannot read {golden_path}: {exc}") from exc
     if not isinstance(golden, dict):
         raise ValidationError(f"{path}: expected a mapping in {golden_path.name}")
+    ok, reason = accuracy.check_golden_identity(
+        golden,
+        chip=_GOLDEN_CHIPS[contract.hardware],
+        checkpoint_tail=contract.fields["hf_model_id"],
+    )
+    if not ok:
+        raise ValidationError(f"{path}: {golden_path.name}: {reason}")
+    ok, reason = accuracy.check_generation_config(golden, contract.fields["generation"])
+    if not ok:
+        raise ValidationError(f"{path}.generation: {golden_path.name}: {reason}")
     # Match golden_score_bounds for older records that omit tolerance fields.
     tolerance = golden.get("tolerance", {})
     if not isinstance(tolerance, dict):
         raise ValidationError(f"{path}: invalid tolerance in {golden_path.name}")
     expected = tolerance.get("abs", accuracy.DEFAULT_TOLERANCE["abs"])
-    band = policy.get("accuracy_gate", {}).get("golden_band_abs")
+    band = contract.fields["accuracy_gate.golden_band_abs"]
     if (
         tolerance.get("mode", "band") != "band"
         or type(expected) not in (int, float)
@@ -6346,6 +6411,47 @@ def _validate_policy_golden(policy: dict[str, Any], path: Path) -> None:
             f"{path}: accuracy_gate.golden_band_abs={band!r} must match "
             f"{golden_path.name} tolerance (mode={tolerance.get('mode', 'band')!r}, abs={expected!r})"
         )
+
+
+def _validate_catalog_peers(
+    contracts: dict[tuple[str, str], _ModelSanityContract], paths: list[Path]
+) -> None:
+    """The runner passes one catalog policy and its recipe, unlike validate --all."""
+    models = (_policy_root() / "models").resolve()
+    supplied = {path.resolve() for path in paths}
+    if not any(path.parent == models for path in supplied):
+        return
+    boards = {hardware for hardware, _ in contracts}
+    for path in sorted(models.glob("*.yaml")):
+        if path in supplied or path.name.startswith(".") or path.is_symlink():
+            continue
+        try:
+            policy = _load_yaml(path)
+            board = policy.get("hardware")
+            tiers = policy.get("tiers")
+            recipe = policy.get("recipe")
+            if (
+                not isinstance(board, str)
+                or board not in boards
+                or not isinstance(tiers, dict)
+                or "model_sanity" not in tiers
+                or not isinstance(recipe, str)
+                or not _is_canonical_recipe_path(
+                    REPO_ROOT / recipe, repo_root=REPO_ROOT
+                )
+            ):
+                continue
+            peer = validate_policy_structure(
+                policy, context=str(path), base_dir=REPO_ROOT
+            )
+        except ValidationError:
+            # Only valid peers define a launch. Explicit inputs (including
+            # every policy in validate --all) are always checked strictly.
+            continue
+        if peer is not None:
+            selected = contracts.get((peer.hardware, peer.model_key))
+            if selected is not None:
+                selected.check_against(peer)
 
 
 def validate_paths(
@@ -6365,6 +6471,7 @@ def validate_paths(
 
     repo_root_res = REPO_ROOT.resolve()
     recipe_items: list[tuple[Path, dict[str, Any]]] = []
+    contracts: dict[tuple[str, str], _ModelSanityContract] = {}
     validated: list[str] = []
 
     for path in paths:
@@ -6389,11 +6496,23 @@ def validate_paths(
         elif schema == DATASET_SCHEMA:
             validate_dataset_structure(doc, context=str(path))
         elif schema == POLICY_SCHEMA:
-            validate_policy_structure(doc, context=str(path), base_dir=REPO_ROOT)
-            _validate_policy_golden(doc, path)
+            contract = validate_policy_structure(
+                doc, context=str(path), base_dir=REPO_ROOT
+            )
+            if contract is not None:
+                key = (contract.hardware, contract.model_key)
+                if key in contracts:
+                    contract.check_against(contracts[key])
+                else:
+                    contracts[key] = contract
         else:
             raise ValidationError(f"{path}: unsupported schema_version {schema!r}")
         validated.append(str(path))
+
+    if contracts:
+        _validate_catalog_peers(contracts, paths)
+    for contract in contracts.values():
+        _validate_policy_golden(contract)
 
     expanded_flag_sets: list[tuple[str, str, list[str]]] = []
     checked_combinations = 0
