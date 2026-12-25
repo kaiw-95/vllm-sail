@@ -291,7 +291,8 @@ up stages by `kind`.
   optional `input.range_ratio` defaults to zero and must be in `[0, 1)`.
 
 Policies sharing a `golden_model_key` on one board family must use the same
-main model checkpoint and effective `--revision`, GSM8K dataset version,
+main model checkpoint (both `hf_model_id` and the effective `assets.model`
+key for offline weights), effective `--revision`, GSM8K dataset version,
 sample selection, evaluation seed, batch size, generation settings and
 accuracy gate. The evaluation seed is the one on the `evalscope` stage.
 The probe and server have independent seeds. Device count,
@@ -300,7 +301,9 @@ capture settings can vary across valid deployments. The golden's `serving`
 block records the original run. Use separate goldens for different board
 families.
 
-With a formal golden, `accuracy_gate.method` is
+The formal golden must match the model key and dataset sampling settings.
+The validator also compares versioned dataset IDs and recorded filters
+when available. With a formal golden, `accuracy_gate.method` is
 `golden_band` and `golden_band_abs` must match the golden's absolute band
 in `tolerance.abs`. Without one, a qualifying full run can emit a
 pending-review candidate. Accuracy stays failing until review and promotion.

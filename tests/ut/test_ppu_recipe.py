@@ -1764,13 +1764,10 @@ def test_null_tiers_rejected_before_golden_lookup(tmp_path):
 )
 def test_validate_shared_golden_policies(tmp_path, monkeypatch, field, value):
     recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
-    other = policy.with_name("other.yaml")
-    doc = ppu_recipe._load_yaml(policy)
     second_recipe = recipe.with_name("other.yaml")
-    doc["recipe"] = second_recipe.relative_to(tmp_path).as_posix()
+    other = _write_decode_sanity_peer(tmp_path, policy, second_recipe)
+    doc = ppu_recipe._load_yaml(other)
     stages = doc["tiers"]["model_sanity"]["stages"]
-    for stage in stages:
-        stage["preset"] = "decode"
     stages[0]["probe"]["seed"] = 7
     stages[1]["limit"] = 1319
     doc["accuracy_gate"].pop("save_per_question")
@@ -1801,6 +1798,76 @@ def test_validate_shared_golden_policies(tmp_path, monkeypatch, field, value):
         with pytest.raises(ppu_recipe.ValidationError, match=field) as exc:
             ppu_recipe.validate_paths(paths, vllm_parser_mode="skip")
         assert policy.name in str(exc.value) and other.name in str(exc.value)
+
+
+def _write_decode_sanity_peer(root, policy, recipe):
+    other = policy.with_name("other.yaml")
+    doc = ppu_recipe._load_yaml(policy)
+    doc["recipe"] = recipe.relative_to(root).as_posix()
+    for stage in doc["tiers"]["model_sanity"]["stages"]:
+        stage["preset"] = "decode"
+    _write_yaml(other, doc)
+    return other
+
+
+@pytest.mark.parametrize("inherit_asset", [False, True])
+def test_shared_golden_checks_effective_offline_asset(
+    tmp_path, monkeypatch, inherit_asset
+):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    other_recipe = recipe.with_name("other.yaml")
+    other = _write_decode_sanity_peer(tmp_path, policy, other_recipe)
+    model = ppu_recipe._load_yaml(recipe)
+    variant = model["variants"]["default"]
+    original = variant["assets"]["model"]
+    model["ppu"]["assets"]["model"] = "other-weights"
+    _write_yaml(other_recipe, model)
+    # The variant still selects the same asset despite a different default.
+    paths = ppu_recipe._discover_default_paths()
+    ppu_recipe.validate_paths(paths, vllm_parser_mode="skip")
+
+    if inherit_asset:
+        del variant["assets"]
+    else:
+        variant["assets"]["model"] = "other-weights"
+        model["ppu"]["assets"]["model"] = original
+    _write_yaml(other_recipe, model)
+    assets = tmp_path / "assets.yaml"
+    _write_yaml(assets, {original: "/weights/a", "other-weights": "/weights/b"})
+    first, second = [
+        ppu_recipe.resolve_recipe(
+            path,
+            policy_path=pol,
+            tier="model_sanity",
+            assets_map_path=assets,
+            base_env={},
+        )
+        for path, pol in ((recipe, policy), (other_recipe, other))
+    ]
+    assert first["hf_model_id"] == second["hf_model_id"]
+    assert first["golden_model_key"] == second["golden_model_key"]
+    assert (first["resolved_model"], second["resolved_model"]) == (
+        "/weights/a",
+        "/weights/b",
+    )
+    for inputs in ([other], [other_recipe, other], paths):
+        with pytest.raises(ppu_recipe.ValidationError, match=r"assets\.model") as exc:
+            ppu_recipe.validate_paths(inputs, vllm_parser_mode="skip")
+        assert policy.name in str(exc.value) and other.name in str(exc.value)
+
+
+def test_shared_golden_uses_revision_after_removals(tmp_path, monkeypatch):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    _write_decode_sanity_peer(tmp_path, policy, recipe)
+    model = ppu_recipe._load_yaml(recipe)
+    model["model"]["base_args"].extend(["--revision", "pinned"])
+    model["presets"]["decode"]["remove_args"] = ["--revision"]
+    _write_yaml(recipe, model)
+    with pytest.raises(ppu_recipe.ValidationError, match="--revision"):
+        ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
+    model["presets"]["prefill"]["remove_args"] = ["--revision"]
+    _write_yaml(recipe, model)
+    ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
 
 
 def test_shared_golden_is_board_scoped(tmp_path):
@@ -1838,20 +1905,53 @@ def test_runner_rejects_peer_drift_before_launch(tmp_path, monkeypatch):
     launch.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["checkpoint_tail", "generation"])
-def test_validate_single_policy_against_formal_golden(tmp_path, monkeypatch, field):
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("checkpoint_tail", "Example/Other"),
+        ("generation", {"top_p": 0.5}),
+        ("model", "other"),
+        ("dataset", None),
+        ("dataset.dataset_id", "gsm8k@other"),
+        ("dataset.subset_list", ["other"]),
+        ("dataset.few_shot_num", 99),
+        ("dataset.few_shot_random", True),
+        ("dataset.num_expected", 100),
+        ("dataset.filters", {}),
+    ],
+)
+def test_validate_single_policy_against_formal_golden(
+    tmp_path, monkeypatch, field, value
+):
     recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
     key = ppu_recipe.resolve_recipe(recipe)["golden_model_key"]
     golden = tmp_path / GOLDENS.relative_to(ROOT) / f"accuracy_{key}_890p.json"
     golden.parent.mkdir(parents=True)
     record = json.loads((GOLDENS / golden.name).read_text())
-    record[field] = "Example/Other" if field == "checkpoint_tail" else {"top_p": 0.5}
+    if field.startswith("dataset."):
+        record["dataset"][field.split(".")[1]] = value
+    else:
+        record[field] = value
     golden.write_text(json.dumps(record))
     with pytest.raises(
-        ppu_recipe.ValidationError, match="checkpoint|generation"
+        ppu_recipe.ValidationError, match=field.removesuffix("_tail")
     ) as exc:
         ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
     assert policy.name in str(exc.value) and golden.name in str(exc.value)
+
+
+def test_model_sanity_accuracy_gate_keys_without_golden(tmp_path, monkeypatch):
+    _, path = _write_recipe_repo(tmp_path, monkeypatch)
+    policy = ppu_recipe._load_yaml(path)
+    policy["accuracy_gate"]["save_per_quesiton"] = False
+    _write_yaml(path, policy)
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="accuracy_gate.*save_per_quesiton"
+    ):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    del policy["accuracy_gate"]
+    _write_yaml(path, policy)
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
 
 
 def test_model_sanity_runner_defaults_and_string_count_keys():
@@ -4735,6 +4835,8 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
         ({"variants": ["tp1"], "hardware_overrides": {"zhenwu_810e": {}}}, "810e"),
         ({"tp": 1, "args": ["--tensor-parallel-size=2"]}, "tp"),
         ({"args": ["--revision"]}, "--revision"),
+        ({"args": ["--revision="]}, "--revision"),
+        ({"args": ["--revision", "   "]}, "--revision"),
         (
             {"args": ["--tensor-parallel-size", "2", "--tensor-parallel-size=1"]},
             "tensor-parallel-size",
@@ -4746,6 +4848,42 @@ def test_preset_scope_and_override_errors(settings, field):
     doc = ppu_recipe._load_yaml(RECIPES_DIR / "Qwen/Qwen3.8-27B.yaml")
     doc["presets"]["decode"] = settings
     with pytest.raises(ppu_recipe.ValidationError, match=rf"presets.decode.*{field}"):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        "model.base_args",
+        "variants.default.extra_args",
+        "hardware_overrides.zhenwu_m890.extra_args",
+        "features.reasoning.args",
+        "features.spec_decoding.modes.mtp.args",
+    ],
+)
+def test_tp_may_override_across_layers_but_not_repeat_within_one(tmp_path, layer):
+    doc = ppu_recipe._load_yaml(GLM_RECIPE)
+    doc["variants"]["default"]["extra_args"] = ["--tensor-parallel-size=2"]
+    doc["features"]["reasoning"]["args"].append("--tensor-parallel-size=4")
+    doc["features"]["spec_decoding"]["modes"]["mtp"]["args"].append(
+        "--tensor-parallel-size=2"
+    )
+    doc["hardware_overrides"]["zhenwu_m890"]["extra_args"] = [
+        "--tensor-parallel-size=4"
+    ]
+    path = tmp_path / "recipe.yaml"
+    _write_yaml(path, doc)
+    resolved = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    flags = resolved["flags"]
+    assert flags.count("--tensor-parallel-size") == 1
+    assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
+    args = doc
+    for key in layer.split("."):
+        args = args[key]
+    args.extend(["--tensor-parallel-size", "8"])
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=rf"{layer}.*duplicate --tensor-parallel-size"
+    ):
         ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
 
 

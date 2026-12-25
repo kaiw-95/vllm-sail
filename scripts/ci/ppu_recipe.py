@@ -5608,9 +5608,18 @@ class _ModelSanityContract(NamedTuple):
                 )
 
 
+_GOLDEN_DATASET_FIELDS = (
+    "subset_list",
+    "few_shot_num",
+    "few_shot_random",
+    "num_expected",
+)
+
+
 def _model_sanity_contract(
     location: str,
     resolved: dict[str, Any],
+    model_asset: str,
     stage: dict[str, Any],
     dataset: dict[str, Any],
     gate: dict[str, Any],
@@ -5623,9 +5632,12 @@ def _model_sanity_contract(
         resolved["golden_model_key"],
         {
             "hf_model_id": resolved["hf_model_id"],
-            "resolved_model": resolved["resolved_model"],
+            # Without an assets map resolved_model is just the HF fallback.
+            "assets.model": model_asset,
             "--revision": _flag_value(flags, "--revision"),
             "dataset": stage["dataset"],
+            **{f"dataset.{key}": dataset.get(key) for key in _GOLDEN_DATASET_FIELDS},
+            "dataset.filters": dataset.get("filters"),
             "limit": stage.get("limit") or dataset.get("num_expected"),
             "seed": stage["seed"],
             "eval_batch_size": stage["eval_batch_size"],
@@ -5893,8 +5905,17 @@ def validate_policy_structure(
             )
         if "model_sanity" in tiers:
             if "accuracy_gate" in policy:
-                gate = policy["accuracy_gate"]
-                if not isinstance(gate, dict) or gate.get("method") != "golden_band":
+                gate = _check_keys(
+                    policy["accuracy_gate"],
+                    allowed={
+                        "method",
+                        "golden_band_abs",
+                        "golden_source",
+                        "save_per_question",
+                    },
+                    context=f"{context}.accuracy_gate",
+                )
+                if gate.get("method") != "golden_band":
                     raise ValidationError(
                         f"{context}.accuracy_gate.method must be golden_band"
                     )
@@ -5984,10 +6005,14 @@ def validate_policy_structure(
                         raise ValidationError(
                             f"{context}: dataset {dataset_ref} version mismatch in {ds_path}"
                         )
-                    if resolved is not None:
+                    if resolved is not None and rec_doc is not None:
+                        identity = _effective_variant_identity(
+                            rec_doc["ppu"], rec_doc["model"], var_cfg
+                        )
                         contract = _model_sanity_contract(
                             stage_context,
                             resolved,
+                            identity["assets"]["model"],
                             stage,
                             ds_doc,
                             policy.get("accuracy_gate", {}),
@@ -6386,6 +6411,29 @@ def _validate_policy_golden(contract: _ModelSanityContract) -> None:
         raise ValidationError(f"{path}: cannot read {golden_path}: {exc}") from exc
     if not isinstance(golden, dict):
         raise ValidationError(f"{path}: expected a mapping in {golden_path.name}")
+    if golden.get("model") != contract.model_key:
+        raise ValidationError(
+            f"{path}: {golden_path.name}: model must match {contract.model_key!r}"
+        )
+    dataset = golden.get("dataset")
+    if not isinstance(dataset, dict):
+        raise ValidationError(f"{path}: {golden_path.name}: dataset must be a mapping")
+    # Older records use a local path or omit dataset_id and filters.
+    dataset_id = dataset.get("dataset_id", "")
+    if not isinstance(dataset_id, str) or (
+        "@" in dataset_id and dataset_id != contract.fields["dataset"]
+    ):
+        raise ValidationError(
+            f"{path}: {golden_path.name}: dataset.dataset_id mismatch"
+        )
+    for key in (*_GOLDEN_DATASET_FIELDS, "filters"):
+        if key == "filters" and key not in dataset:
+            continue
+        expected = contract.fields[f"dataset.{key}"]
+        if expected is None or dataset.get(key) != expected:
+            raise ValidationError(
+                f"{path}: {golden_path.name}: dataset.{key} must match the policy dataset"
+            )
     ok, reason = accuracy.check_golden_identity(
         golden,
         chip=_GOLDEN_CHIPS[contract.hardware],
