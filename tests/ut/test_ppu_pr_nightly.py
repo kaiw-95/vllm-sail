@@ -83,6 +83,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
     for filename in ("ppu_e2e_select.py", "ppu_recipe.py"):
         shutil.copy(ROOT / "scripts/ci" / filename, selector_dir)
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
     shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-policy.yaml")
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy", True)
@@ -251,12 +252,17 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         == "${{ github.event.repository.default_branch }}"
     )
     assert jobs["select"]["needs"] == "validate"
-    assert jobs["select"]["permissions"] == {"contents": "read"}
+    assert jobs["select"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+    }
     assert jobs["select"]["outputs"] == {
+        "image_digest": "${{ steps.image.outputs.image_digest }}",
+        "image_outcome": "${{ steps.image.outcome }}",
         "recipe_models": "${{ steps.select.outputs.recipe_models }}",
         "recipe_matrix": "${{ steps.select.outputs.recipe_matrix }}",
     }
-    assert jobs["select"]["steps"][1]["with"] == {
+    assert jobs["select"]["steps"][2]["with"] == {
         "ref": "${{ inputs.head_sha }}",
         "path": "candidate",
         "persist-credentials": False,
@@ -271,6 +277,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "needs.select.outputs.recipe_matrix != ''" in jobs["recipe"]["if"]
     assert jobs["recipe"]["with"] == {
         "pr_mode": False,
+        "image_digest": "${{ needs.select.outputs.image_digest }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "wheel_source_sha": "${{ inputs.head_sha }}",
         "build_run_id": "${{ github.run_id }}",
@@ -320,6 +327,38 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     )
 
 
+def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = workflow["jobs"]["sanity"]["steps"]
+    by_id = {step.get("id"): step for step in steps}
+    verify, image, probe, mounts, recipe = (
+        by_id[key]
+        for key in (
+            "verify-trusted",
+            "runtime-image",
+            "mount-probe",
+            "mounts",
+            "recipe",
+        )
+    )
+    source = next(step for step in steps if step["name"] == "Check out vLLM SAIL")
+    assert steps.index(verify) < steps.index(image) < steps.index(probe)
+    assert steps.index(probe) < steps.index(mounts) < steps.index(source)
+    assert probe["if"] == "inputs.selected_matrix != ''"
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
+    assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
+    assert recipe["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    for step_id in ("collect", "retain"):
+        assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
+    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert probe["with"]["image"] == recipe["with"]["image"]
+
+
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     recipe = yaml.safe_load(
         (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
@@ -329,9 +368,9 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         step for step in steps if step.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 2
-    assert checkouts[1]["with"]["ref"] == "${{ github.sha }}"
-    assert checkouts[1]["with"]["sparse-checkout"] == "scripts/ci"
-    assert checkouts[1]["with"]["persist-credentials"] is False
+    assert checkouts[0]["with"]["ref"] == "${{ github.sha }}"
+    assert checkouts[0]["with"]["sparse-checkout"] == "scripts/ci"
+    assert checkouts[0]["with"]["persist-credentials"] is False
 
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")
@@ -499,7 +538,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
             "PPU_CI_DG_CACHE_DIR": str(dg_cache),
             "GSM8K_DATASET_PATH": str(gsm8k),
             "MODEL_ID": "test/model",
-            "RECIPE_PATH": "tests/ppu/recipes/test.yaml",
+            "RECIPE_PATH": "recipes/models/test.yaml",
             "POLICY_PATH": "tests/ppu/policy/models/test.yaml",
             "TIER": "model_sanity",
             "PRESET": "",

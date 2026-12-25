@@ -44,8 +44,16 @@ def select_wheels(controller, run_id, now):
         ):
             continue
         if run_id is None:
-            created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
-            if not timedelta(0) <= now - created < timedelta(hours=24):
+            raw_created = run.get("created_at")
+            if not isinstance(raw_created, str):
+                continue
+            try:
+                created = datetime.fromisoformat(raw_created.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if created.tzinfo is None or not (
+                timedelta(0) <= now - created < timedelta(hours=24)
+            ):
                 continue
         if donor := built_artifact(controller, run, run["head_sha"], historical=False):
             return donor
@@ -71,7 +79,19 @@ def main(env=None, github=None, now=None):
     )
     if pin.get("type") != "file" or pin.get("encoding") != "base64":
         raise ValueError("Nightly wheel source is missing the upstream vLLM pin")
-    vllm_sha = base64.b64decode(pin["content"]).decode("ascii").strip()
+    content = pin.get("content")
+    if not isinstance(content, str):
+        raise ValueError("Nightly wheel source has an invalid upstream vLLM pin")
+    try:
+        vllm_sha = (
+            base64.b64decode(content.replace("\n", ""), validate=True)
+            .decode("ascii")
+            .strip()
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "Nightly wheel source has an invalid upstream vLLM pin"
+        ) from exc
     if not valid_sha(vllm_sha):
         raise ValueError("Nightly wheel source has an invalid upstream vLLM pin")
     with open(env["GITHUB_OUTPUT"], "a") as output:

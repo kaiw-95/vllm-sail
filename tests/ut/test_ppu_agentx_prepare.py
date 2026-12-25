@@ -128,6 +128,11 @@ def test_prepare_skips_failed_stale_and_manually_dispatched_builds(tmp_path):
         nightly_run(45, created_at="2026-12-08T15:29:59Z"),
         nightly_run(44, event="workflow_dispatch"),
         nightly_run(43, head_repository={"full_name": "some-fork/vllm-sail"}),
+        nightly_run(47, created_at=None),
+        nightly_run(48, created_at="invalid"),
+        nightly_run(49, created_at="2026-12-09T13:00:00"),
+        nightly_run(50, created_at="2026-12-08T15:30:00Z"),
+        nightly_run(51, created_at="2026-12-09T15:30:01Z"),
         nightly_run(),
     ]
     outputs, _ = prepare(tmp_path, {RUNS: {"workflow_runs": runs}, **wheel_routes()})
@@ -176,6 +181,23 @@ def test_prepare_explicit_run_rejects_a_manual_wheel_build(tmp_path):
     run = nightly_run(event="workflow_dispatch")
     with pytest.raises(ValueError, match="No verified.*run 42"):
         prepare(tmp_path, {"/actions/runs/42": run}, run_id="42")
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("run_id", ["0", "001", "１２３", "42/attempts/2", "1" * 21])
+def test_prepare_rejects_invalid_manual_run_id_before_api_calls(tmp_path, run_id):
+    with pytest.raises(ValueError, match="must be a positive GitHub Actions run ID"):
+        prepare(tmp_path, {}, run_id=run_id)
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("content", [None, "!!!!", "/w==", "YWJj", "YQ==extra"])
+def test_prepare_rejects_invalid_upstream_pin(tmp_path, content):
+    routes = {RUNS: {"workflow_runs": [nightly_run()]}, **wheel_routes()}
+    routes["/contents/.github/vllm-main-verified.commit"]["content"] = content
+
+    with pytest.raises(ValueError, match="invalid upstream vLLM pin"):
+        prepare(tmp_path, routes)
     assert not (tmp_path / "output").exists()
 
 
