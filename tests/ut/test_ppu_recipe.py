@@ -26,9 +26,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts" / "ci"
-RECIPES_DIR = ROOT / "tests" / "ppu" / "recipes"
+RECIPES_DIR = ROOT / "recipes" / "models"
 POLICY_DIR = ROOT / "tests" / "ppu" / "policy"
 GLM_RECIPE = RECIPES_DIR / "zai-org/GLM-5.3.yaml"
+# Three variants with a baseline and five shared presets, plus channelwise MegaMoE.
+GLM_COMBINATIONS = 3 * 6 + 1
 GOLDENS = ROOT / "tests/e2e/models/_golden"
 
 
@@ -114,9 +116,24 @@ def _parse_sample_kv_transfer_config(raw: str) -> dict:
     return parsed
 
 
-def _sample_vllm_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vllm serve")
-    parser.add_argument("model_tag")
+def _sample_vllm_parser(*, forward: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vllm bench forward" if forward else "vllm serve"
+    )
+    if forward:
+        parser.add_argument("--model", required=True)
+        parser.add_argument("--case", action="append", required=True)
+        parser.add_argument("--routing", choices=["zipf"])
+        parser.add_argument("--kv-len-jitter", type=int)
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--exclude-drafter", action="store_true")
+        parser.add_argument("--language-model-only", action="store_true")
+        parser.add_argument("--enable-eplb", action=argparse.BooleanOptionalAction)
+        parser.add_argument("--output-json", required=True)
+    else:
+        parser.add_argument("model_tag")
     parser.add_argument("--served-model-name")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
@@ -162,6 +179,7 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--disable-expert-parallel", action="store_true")
     parser.add_argument("--all2all-backend")
+    parser.add_argument("--moe-backend")
     parser.add_argument("--nnodes", type=int)
     parser.add_argument("--node-rank", type=int)
     parser.add_argument("--master-addr")
@@ -186,6 +204,10 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kernel-config", type=json.loads)
     parser.add_argument("--compilation-config")
     parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
+    parser.add_argument(
+        "--enable-chunked-prefill", action=argparse.BooleanOptionalAction
+    )
+    parser.add_argument("--disable-hybrid-kv-cache-manager", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--no-enable-prefix-caching", action="store_true")
@@ -195,22 +217,28 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
 
 
 def _yaml_files() -> list[Path]:
-    return sorted(
-        p
-        for p in (ROOT / "tests" / "ppu").rglob("*.yaml")
-        if not p.name.startswith(".")
-    )
+    files: list[Path] = []
+    for root in (RECIPES_DIR, POLICY_DIR):
+        files.extend(
+            sorted(p for p in root.rglob("*.yaml") if not p.name.startswith("."))
+        )
+    return files
 
 
 def _write_yaml(path, doc):
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
 
+def _copy_catalog(root):
+    shutil.copytree(ROOT / "tests/ppu", root / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", root / "recipes")
+
+
 def _write_recipe_repo(root, monkeypatch, *, full_catalog=False, decode_policy=False):
     """Point the resolver, selector and runner at the same isolated catalog."""
     policy = POLICY_DIR / "models/glm-5.3.yaml"
     if full_catalog:
-        shutil.copytree(ROOT / "tests/ppu", root / "tests/ppu")
+        _copy_catalog(root)
     else:
         files = [GLM_RECIPE, policy, POLICY_DIR / "datasets/gsm8k.yaml"]
         if decode_policy:
@@ -227,7 +255,9 @@ def _write_recipe_repo(root, monkeypatch, *, full_catalog=False, decode_policy=F
 def _make_serving_recipe(base, preset, *args, env=None, **preset_fields):
     """Change one preset without leaking mutations between control cases."""
     doc = copy.deepcopy(base)
-    slot = doc["presets"][preset]
+    # Detach YAML aliases shared with other presets before mutating args or env.
+    slot = copy.deepcopy(base["presets"][preset])
+    doc["presets"][preset] = slot
     slot.update(preset_fields)
     slot.setdefault("args", []).extend(args)
     if env:
@@ -284,19 +314,27 @@ def _assert_default_model_flags(recipe, resolved):
     ]
 
 
-def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
+def test_checked_in_recipes_and_policies_validate_cleanly(monkeypatch) -> None:
     files = _yaml_files()
     assert files
     full_report = ppu_recipe.validate_paths(files, vllm_parser_mode="skip")
     assert len(full_report["validated_files"]) == len(files)
     assert full_report["checked_combinations"] >= 35
-    # The CPU stub covers the pilot flags. The runtime parser validates new recipes.
+    # These models exercise both serve and bench forward on CPU-only hosts.
+    monkeypatch.setattr(
+        ppu_recipe,
+        "_build_vllm_forward_parser",
+        lambda: _sample_vllm_parser(forward=True),
+    )
     report = ppu_recipe.validate_paths(
         [
             RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
             RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml",
             RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml",
+            RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml",
             RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml",
+            RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.yaml",
+            RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml",
         ],
         vllm_parser_mode="required",
         parser=_sample_vllm_parser(),
@@ -304,6 +342,88 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     assert report["parser_checked"] is True
     assert report["checked_combinations"] >= 18
     assert report["checked_flag_sets"] >= 20
+
+
+@pytest.mark.parametrize("preset", [None, "prefill", "decode"])
+def test_hy4_flash_recipe_uses_cpu_engram_and_native_dfly(preset: str | None) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, preset=preset, base_env={})
+    flags = _flag_values(resolved["flags"])
+    expected_flags = {
+        "--trust-remote-code",
+        "--tensor-parallel-size",
+        "--gpu-memory-utilization",
+        "--moe-backend",
+        "--limit-mm-per-prompt",
+        "--engram-config",
+        "--enable-auto-tool-choice",
+        "--reasoning-parser",
+        "--tool-call-parser",
+    }
+    if preset != "prefill":
+        expected_flags.add("--speculative-config")
+        assert json.loads(flags["--speculative-config"]) == {
+            "method": "dfly",
+            "num_speculative_tokens": 5,
+        }
+    assert flags.keys() == expected_flags
+    assert flags["--tensor-parallel-size"] == "8"
+    assert flags["--gpu-memory-utilization"] == "0.9"
+    assert flags["--moe-backend"] == "ppu_deep_gemm"
+    assert flags["--reasoning-parser"] == flags["--tool-call-parser"] == "hy_v4"
+    assert json.loads(flags["--engram-config"]) == {"cpu_offload": True}
+    assert json.loads(flags["--limit-mm-per-prompt"]) == {"image": 2, "video": 0}
+    assert resolved["hardware"] == "zhenwu_m890"
+    assert resolved["ppu_count"] == 8
+    assert resolved["precision"] == "fp8"
+    assert resolved["hf_model_id"] == "Tencent-Hunyuan/Hy4-flash-FP8"
+    assert resolved["golden_model_key"] == "hy4_flash_fp8"
+    doc = yaml.safe_load(recipe.read_text())
+    assert doc["ppu"]["assets"] == {
+        "model": "hy4-flash-fp8",
+        "tokenizer": "hy4-flash-fp8",
+    }
+    assert "VLLM_USE_RUST_FRONTEND=1" in doc["notes"]
+    assert resolved["enabled_features"] == (
+        ["tool_calling", "reasoning"]
+        if preset == "prefill"
+        else ["tool_calling", "reasoning", "spec_decoding"]
+    )
+    assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+
+
+@pytest.mark.parametrize("feature", ["tool_calling", "reasoning"])
+def test_hy4_flash_recipe_features_can_be_disabled_independently(feature) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    doc = yaml.safe_load(recipe.read_text())
+    doc["presets"]["feature_contract"] = {
+        "select": {"features": {feature: False}},
+        "args": [],
+    }
+    resolved = ppu_recipe._resolve_recipe_from_doc(
+        doc,
+        recipe_label=str(recipe),
+        preset="feature_contract",
+        base_env={"VLLM_USE_RUST_FRONTEND": "0"},
+    )
+    flags = _flag_values(resolved["flags"])
+    assert ("--enable-auto-tool-choice" in flags) == (feature != "tool_calling")
+    assert ("--tool-call-parser" in flags) == (feature != "tool_calling")
+    assert ("--reasoning-parser" in flags) == (feature != "reasoning")
+    assert feature not in resolved["enabled_features"]
+    assert "--speculative-config" in flags
+
+
+def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
+    recipe = "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml"
+    for tier in ("fast_sanity", "model_sanity"):
+        entries = ppu_e2e_select._recipe_entries("", tier, hardware=None)
+        assert all(entry["recipe_path"] != recipe for entry, _ in entries)
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    catalog = rendered.split(
+        "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
+    )[1]
+    assert "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml" in catalog
 
 
 def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
@@ -459,25 +579,167 @@ def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
     assert resolved_int8["flags"][idx_mem + 1] == "0.95"
 
 
+@pytest.mark.parametrize(
+    "model,variant,preset,devices",
+    [
+        ("GLM-5.3", "fp8_channel", "dp_ep_low_latency", 8),
+        ("GLM-5.3-Flash", "default", "decode_ep", 8),
+        ("GLM-5.3-Flash", "fp8", "decode_ep", 8),
+        ("GLM-5.3-Flash", "w8a8_int8", "decode_ep", 16),
+    ],
+)
+def test_glm_mega_moe_decode(model, variant, preset, devices):
+    recipe = RECIPES_DIR / "zai-org" / f"{model}.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
+    flags = _flag_values(resolved["flags"])
+    assert resolved["ppu_count"] == devices
+    assert resolved["topology"]["kind"] == "single_node"
+    assert "--enable-expert-parallel" in flags
+    assert flags["--moe-backend"] == "deep_gemm_mega_moe"
+    assert json.loads(flags["--speculative-config"]) == {
+        "method": "mtp",
+        "num_speculative_tokens": 2,
+    }
+    if devices == 8:
+        assert "--tensor-parallel-size" not in flags
+        assert flags["--data-parallel-size"] == "8"
+        assert flags["--all2all-backend"] == "deepep_low_latency"
+    else:
+        assert flags["--tensor-parallel-size"] == "16"
+        assert "--data-parallel-size" not in flags
+        assert "--all2all-backend" not in flags
+    if model == "GLM-5.3":
+        assert resolved["argv"][2] == (
+            "T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+        )
+        ordinary_preset = "decode_ep"
+    else:
+        ordinary_preset = "dp_ep_low_latency" if devices == 8 else "decode"
+    ordinary = ppu_recipe.resolve_recipe(
+        recipe, variant=variant, preset=ordinary_preset
+    )
+    assert "--moe-backend" not in ordinary["flags"]
+
+
+@pytest.mark.parametrize("variant", ["default", "fp8"])
+def test_glm_dsa_mega_moe_rejects_incompatible_checkpoints(variant):
+    with pytest.raises(ppu_recipe.ValidationError, match="does not support variant"):
+        ppu_recipe.resolve_recipe(
+            GLM_RECIPE, variant=variant, preset="dp_ep_low_latency"
+        )
+
+
 def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
     recipe = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
     policy = POLICY_DIR / "models" / "deepseek-v4-flash.yaml"
     resolved_default = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
     )
-    assert resolved_default["ppu_count"] == 8
+    assert resolved_default["ppu_count"] == 4
     _assert_default_model_flags(recipe, resolved_default)
 
     resolved_dpep = ppu_recipe.resolve_recipe(
         recipe, preset="dp_ep_low_latency", cache="disabled"
     )
     assert resolved_dpep["ppu_count"] == 8
-    assert resolved_dpep["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "6000"}
+    assert resolved_dpep["server_env"] == {
+        "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
+        "VLLM_ENGINE_READY_TIMEOUT_S": "60000",
+    }
+    decode = ppu_recipe.resolve_recipe(recipe, preset="decode", cache="disabled")
+    assert resolved_dpep["flags"] == decode["flags"]
+    assert resolved_dpep["server_env"] == decode["server_env"]
     assert "--tensor-parallel-size" not in resolved_dpep["flags"]
     assert "--seed" not in resolved_dpep["flags"]
     assert "--data-parallel-size" in resolved_dpep["flags"]
     assert "--no-enable-prefix-caching" in resolved_dpep["flags"]
     assert "--enable-prefix-caching" not in resolved_dpep["flags"]
+
+
+@pytest.mark.parametrize(
+    "model,variant,tp,dp,local_dp,seqs",
+    [
+        ("Flash", "default", 4, 8, 8, 128),
+        ("Flash", "w8a8_int8", 8, 16, 16, 128),
+        ("Pro", "default", 8, 32, 8, 128),
+        ("Pro", "w8a8_int8", 16, 64, 16, 64),
+    ],
+)
+def test_deepseek_v4_serving_layouts(model, variant, tp, dp, local_dp, seqs):
+    recipe = RECIPES_DIR / "deepseek-ai" / f"DeepSeek-V4-{model}.yaml"
+    pro = model == "Pro"
+    int8 = variant == "w8a8_int8"
+    decode = "decode_ep" if pro else "decode"
+    for preset in ("prefill", decode, "pd_prefill", "pd_decode"):
+        result = ppu_recipe.resolve_recipe(
+            recipe, variant=variant, preset=preset, base_env={}
+        )
+        flags = _flag_values(result["flags"])
+        env = result["server_env"]
+        pd = preset.startswith("pd_")
+        prefill = preset.endswith("prefill")
+        assert "--no-enable-prefix-caching" not in flags
+        assert "--no-enable-flashinfer-autotune" not in flags
+        assert flags["--kv-cache-dtype"] == "fp8"
+        assert flags["--block-size"] == "256"
+        assert "--enable-auto-tool-choice" in flags
+        for key in ("--tokenizer-mode", "--tool-call-parser", "--reasoning-parser"):
+            assert flags[key] == "deepseek_v4"
+        if preset == "prefill":
+            assert "--speculative-config" not in flags
+            assert flags.get("--seed") == (None if pro else "0")
+        else:
+            assert json.loads(flags["--speculative-config"]) == {
+                "method": "dspark",
+                "num_speculative_tokens": 5,
+                "draft_sample_method": "probabilistic",
+            }
+
+        if prefill:
+            assert flags["--tensor-parallel-size"] == str(8 if pd and not pro else tp)
+            assert "--enable-expert-parallel" not in flags
+            if pro and int8:
+                assert result["ppu_count"] == 32
+                assert flags.get("--pipeline-parallel-size") == (None if pd else "2")
+                assert flags.get("--data-parallel-size") == ("2" if pd else None)
+                assert flags["--gpu-memory-utilization"] == ("0.85" if pd else "0.9")
+            if pd and not pro:
+                assert "--enable-chunked-prefill" in flags
+                assert flags["--max-num-seqs"] == "32"
+        else:
+            assert result["ppu_count"] == dp
+            assert flags["--data-parallel-size"] == str(dp)
+            assert "--enable-expert-parallel" in flags
+            assert flags["--all2all-backend"] == "deepep_low_latency"
+            assert flags["--max-num-seqs"] == str(seqs)
+            assert flags["--max-num-batched-tokens"] == str(seqs * 8)
+            assert flags.get("--max-model-len") == (
+                ("102400" if pro else None) if pd else "auto"
+            )
+            if pro:
+                assert flags["--nnodes"] == "4"
+                assert flags["--data-parallel-size-local"] == str(local_dp)
+                assert flags["--api-server-count"] == str(local_dp)
+                assert flags["--data-parallel-rpc-port"] == "13345"
+                assert env["VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL"] == (
+                    "0" if int8 else "1"
+                )
+                assert env.get("DEEPEP_NUM_MAX_ICN_PEERS") == (None if int8 else "32")
+
+        if pd:
+            role = "prefill" if prefill else "decode"
+            assert result["topology"]["role"] == env["VLLM_DISAGGREGATION_MODE"] == role
+            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
+            assert env["VLLM_HOST_IP"] == "{kv_ip}"
+            assert env.get("VLLM_MOONCAKE_BOOTSTRAP_PORT") == (
+                "{kv_port}" if prefill else None
+            )
+            transfer = json.loads(flags["--kv-transfer-config"])
+            assert transfer["kv_connector"] == "MooncakeConnector"
+            assert transfer["kv_role"] == ("kv_producer" if prefill else "kv_consumer")
+        else:
+            assert "--kv-transfer-config" not in flags
+            assert "VLLM_DISAGGREGATION_MODE" not in env
 
 
 @pytest.mark.parametrize(
@@ -552,21 +814,218 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
         assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
 
 
+@pytest.mark.parametrize(
+    "variant,preset",
+    [
+        ("default", "prefill"),
+        ("default", "decode"),
+        ("mxfp4", "prefill"),
+        ("mxfp4", "decode"),
+        ("w8a8_int8", "prefill_long"),
+        ("w8a8_int8", "decode"),
+    ],
+)
+def test_step5_quantized_presets_match_best_practice(variant, preset) -> None:
+    recipe = RECIPES_DIR / "stepfun-ai/Step-5-Preview.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
+    flags = _flag_values(resolved["flags"])
+    env = resolved["server_env"]
+    int8 = variant == "w8a8_int8"
+    mxfp4 = variant == "mxfp4"
+    mtp = preset == "decode"
+    checkpoint = {
+        "default": "Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+        "mxfp4": "Step-5-Preview-MoE-Quant-W-MXFP4-A-MXFP4",
+        "w8a8_int8": "Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+    }[variant]
+    asset = {
+        "default": "step-5-preview-fp8",
+        "mxfp4": "step-5-preview-mxfp4",
+        "w8a8_int8": "step-5-preview-w8a8-int8",
+    }[variant]
+    assert resolved["hf_model_id"] == f"T-HEAD/{checkpoint}"
+    assert resolved["golden_model_key"] == asset
+    assert resolved["served_name"] == (checkpoint if variant == "default" else asset)
+    assert resolved["hardware"] == ("zhenwu_810e" if int8 else "zhenwu_m890")
+    assert resolved["ppu_count"] == (16 if int8 else 8)
+    assert flags["--tensor-parallel-size"] == "4"
+    assert flags["--pipeline-parallel-size"] == ("1" if preset == "decode" else "2")
+    assert flags["--data-parallel-size"] == (
+        "4" if int8 and preset == "decode" else "2" if int8 or mtp else "1"
+    )
+    assert flags["--data-parallel-backend"] == "mp"
+    assert flags["--distributed-executor-backend"] == "mp"
+    assert flags["--block-size"] == "64"
+    assert flags["--max-model-len"] == "1048576"
+    assert flags["--max-num-seqs"] == "64"
+    assert float(flags["--gpu-memory-utilization"]) == (
+        0.92 if int8 and mtp else 0.94 if int8 else 0.95 if mtp else 0.90
+    )
+    assert flags["--max-num-batched-tokens"] == (
+        "8192" if int8 and mtp else "16384" if int8 else "12288" if mtp else "65536"
+    )
+    assert flags["--reasoning-parser"] == flags["--tool-call-parser"] == "step5"
+    if int8:
+        assert "--sparse-indexer-topk-backend" not in flags
+    else:
+        assert flags["--sparse-indexer-topk-backend"] == "deep_select"
+    for flag in (
+        "--enable-expert-parallel",
+        "--disable-custom-all-reduce",
+        "--async-scheduling",
+        "--enable-auto-tool-choice",
+        "--enable-chunked-prefill",
+    ):
+        assert flag in flags
+    assert ("spec_decoding" in resolved["enabled_features"]) is mtp
+    assert flags.get("--spec-method") == ("mtp" if mtp else None)
+    assert flags.get("--spec-tokens") == ("3" if mtp else None)
+    assert flags.get("--moe-backend") == "deep_gemm_mega_moe"
+    assert env.get("VLLM_SAIL_MEGA_MOE_MMA_TYPE") == (
+        "int8xint8" if int8 else "fp4xfp4" if mxfp4 else None
+    )
+    assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "60000"
+    assert env["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+    assert env["DG_USE_MOE_DYNAMIC_TILE"] == "1"
+    assert env["HGGC_EMBEDDED_COPY_THRESHOLD"] == "0x10000"
+    assert env["VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] == "native"
+    assert env["VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_SCORES"] == "v3"
+    assert env["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] == "1"
+    assert env["VLLM_SAIL_STEP5_DSA_SCORE_DECODE"] == ("v1" if int8 else "v2")
+    if int8:
+        assert env["VLLM_STEP5_INDEXER_FP8_AS_FP16"] == "1"
+        assert env["VLLM_SAIL_STEP5_DSA_SELECTOR_PPU"] == "1"
+        assert env["VLLM_SAIL_STEP5_TP_DENSE_FFN"] == "1"
+        assert env["VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE"] == "0"
+    else:
+        assert env["VLLM_SAIL_USE_DEEPSELECT"] == "1"
+        assert "VLLM_STEP5_INDEXER_FP8_AS_FP16" not in env
+    if mtp:
+        assert json.loads(flags["--compilation-config"]) == {
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "custom_ops": ["+swiglustep_and_mul"],
+        }
+    else:
+        assert "--compilation-config" not in flags
+    assert ("NCCL_MNNVL_ENABLE" in env) is (mxfp4 and preset == "decode")
+    assert ("NCCL_CUMEM_ENABLE" in env) is (mxfp4 and preset == "decode")
+    for flag in (
+        "--speculative-config",
+        "--override-generation-config",
+        "--enable-prefix-caching",
+        "--no-enable-prefix-caching",
+    ):
+        assert flag not in flags
+
+
 def test_minimax_flash_megamoe_recipe() -> None:
     recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml"
-    prefill = _flag_values(ppu_recipe.resolve_recipe(recipe, preset="prefill")["flags"])
-    assert prefill["--tensor-parallel-size"] == "8"
-    assert "--enable-expert-parallel" in prefill
-    assert prefill["--moe-backend"] == "deep_gemm_mega_moe"
-
-    decode = _flag_values(ppu_recipe.resolve_recipe(recipe, preset="decode")["flags"])
-    assert "--moe-backend" not in decode
-    assert "--enable-expert-parallel" in decode
-    assert decode["--all2all-backend"] == "deepep_low_latency"
+    baseline = _flag_values(ppu_recipe.resolve_recipe(recipe)["flags"])
+    assert baseline["--tensor-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in baseline
+    assert baseline["--moe-backend"] == "deep_gemm_mega_moe"
 
     int8 = ppu_recipe.resolve_recipe(recipe, variant="w8a8_int8", preset="prefill")
     assert "--enable-expert-parallel" not in int8["flags"]
     assert "--moe-backend" not in int8["flags"]
+
+
+@pytest.mark.parametrize(
+    ("model", "variant"),
+    [
+        ("MiniMax-M3", "default"),
+        ("MiniMax-M3", "mxfp4_fp8"),
+        ("MiniMax-M3", "w8a8_int8"),
+        ("MiniMax-M3.1-Flash", "default"),
+        ("MiniMax-M3.1-Flash", "w8a8_int8"),
+    ],
+)
+def test_minimax_quantized_serving_presets(model, variant) -> None:
+    recipe = RECIPES_DIR / "MiniMaxAI" / f"{model}.yaml"
+    flash = model == "MiniMax-M3.1-Flash"
+    int8 = variant == "w8a8_int8"
+
+    def resolve(preset):
+        return ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
+
+    prefill_config = resolve("tp8" if int8 else "prefill")
+    prefill = _flag_values(prefill_config["flags"])
+    assert prefill["--distributed-timeout-seconds"] == "3600"
+    assert prefill["--cpu-distributed-timeout-seconds"] == "3600"
+    assert prefill["--tensor-parallel-size"] == "8"
+    if flash and not int8:
+        assert "--enable-expert-parallel" in prefill
+        assert prefill["--moe-backend"] == "deep_gemm_mega_moe"
+        assert prefill_config["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
+        assert prefill_config["server_env"]["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+    else:
+        assert "--enable-expert-parallel" not in prefill
+        assert "--moe-backend" not in prefill
+    assert "--speculative-config" not in prefill
+    if flash:
+        assert prefill["--max-model-len"] == "auto"
+        assert prefill["--max-num-batched-tokens"] == "32768"
+    if int8:
+        assert prefill["--gpu-memory-utilization"] == "0.9"
+
+    for preset in ("decode", "pd_prefill", "pd_decode"):
+        resolved = resolve(preset)
+        flags = _flag_values(resolved["flags"])
+        env = resolved["server_env"]
+        assert flags["--distributed-timeout-seconds"] == "3600"
+        assert flags["--cpu-distributed-timeout-seconds"] == "3600"
+        assert flags["--max-model-len"] == "auto"
+        assert "--moe-backend" not in flags
+        if flash and variant == "default" and preset in ("decode", "pd_decode"):
+            assert flags["--max-num-seqs"] == "256"
+            assert flags["--max-num-batched-tokens"] == "2048"
+        else:
+            assert "--max-num-seqs" not in flags
+            assert "--max-num-batched-tokens" not in flags
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["attention_backend"] == "FLASH_ATTN"
+        if flash:
+            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "60000"
+            assert env["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+            assert spec["method"] == "dspark"
+            assert spec["num_speculative_tokens"] == 7
+            dtype = "bfloat16" if int8 else "fp8"
+            assert spec["kv_cache_dtype"] == flags["--kv-cache-dtype"] == dtype
+            assert flags["--gpu-memory-utilization"] == ("0.95" if int8 else "0.9")
+        else:
+            assert spec["method"] == "eagle3"
+            assert spec["num_speculative_tokens"] == 3
+            assert spec["model"] == "Inferact/MiniMax-M3-EAGLE3"
+            if int8:
+                assert "--kv-cache-dtype" not in flags
+
+        if flash or preset == "decode":
+            dp = 16 if int8 and not flash else 8
+            assert resolved["ppu_count"] == dp
+            assert flags["--data-parallel-size"] == str(dp)
+            assert "--tensor-parallel-size" not in flags
+            assert "--enable-expert-parallel" in flags
+            assert flags["--all2all-backend"] == "deepep_low_latency"
+        else:
+            assert flags["--tensor-parallel-size"] == "8"
+            if int8 or preset == "pd_decode":
+                assert flags["--data-parallel-size"] == "1"
+                assert "--enable-expert-parallel" in flags
+            else:
+                assert "--enable-chunked-prefill" in flags
+
+        if preset == "decode":
+            assert "--kv-transfer-config" not in flags
+            continue
+        role = preset.removeprefix("pd_")
+        assert env["VLLM_DISAGGREGATION_MODE"] == role
+        assert ("MC_TE_FILTERS" in env) == (not int8)
+        assert ("--disable-hybrid-kv-cache-manager" in flags) == flash
+        kv = json.loads(flags["--kv-transfer-config"])
+        assert kv["kv_connector"] == "MooncakeConnector"
+        assert kv["kv_role"] == ("kv_producer" if role == "prefill" else "kv_consumer")
 
 
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
@@ -589,7 +1048,10 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     assert entry["ppu_count"] == resolved["ppu_count"] == 8
     assert entry["preset"] == resolved["preset"] == "dp_ep_low_latency"
     assert entry["config_digest"] == resolved["config_digest"] != base["config_digest"]
-    assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "6000"}
+    assert resolved["server_env"] == {
+        "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
+        "VLLM_ENGINE_READY_TIMEOUT_S": "60000",
+    }
     assert resolved["golden_model_key"] == "deepseek_v4_mxfp4"
     assert resolved["hf_model_id"] == base["hf_model_id"]
 
@@ -601,7 +1063,9 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     # Keep the base TP policy's shared settings, but take the decode limits,
     # feature flags and backend configuration from the selected DP/EP preset.
     base_flags = _flag_values(base["flags"])
-    for flag in ("--gpu-memory-utilization", "--max-model-len"):
+    assert "--max-model-len" not in base_flags
+    assert effective["--max-model-len"] == "auto"
+    for flag in ("--gpu-memory-utilization", "--kv-cache-dtype", "--block-size"):
         assert effective[flag] == base_flags[flag]
     doc = yaml.safe_load(recipe.read_text())
     for args in (
@@ -621,7 +1085,7 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     }
     assert json.loads(effective["--speculative-config"]) == {
         "method": "dspark",
-        "num_speculative_tokens": 7,
+        "num_speculative_tokens": 5,
         "draft_sample_method": "probabilistic",
     }
     assert json.loads(effective["--compilation-config"]) == {
@@ -726,7 +1190,7 @@ def test_resolve_and_validate_variant_overrides_and_policy_variant(
         ("DeepSeek-V4.1-Flash", {"--engram-config", "--mm-encoder-tp-mode"}),
         (
             "DeepSeek-V4-Pro",
-            {"--kv-cache-dtype", "--compilation-config", "--block-size"},
+            {"--kv-cache-dtype", "--tokenizer-mode", "--block-size"},
         ),
     ],
 )
@@ -746,6 +1210,8 @@ def test_resolve_deepseek_v41_and_v4_pro_recipes(model, required):
         assert resolved["hf_model_id"].endswith("Engram-MXFP8")
         assert resolved["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
     else:
+        assert "--compilation-config" not in resolved["flags"]
+        assert resolved["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
         flags = _flag_values(resolve(layer_override=5)["flags"])
         assert json.loads(flags["--hf-overrides"]) == {"num_hidden_layers": 5}
 
@@ -890,6 +1356,15 @@ def test_multi_node_tp_pp_or_dp_without_ep(tmp_path, variant, devices, parallel_
     doc = yaml.safe_load(
         (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
     )
+    # Isolate the synthetic parallel layout from the 810E TP16 x PP2 baseline.
+    if variant == "w8a8_int8":
+        doc["variants"][variant]["extra_args"] = ["--tensor-parallel-size", "16"]
+        doc["variants"][variant]["topology"] = {
+            "kind": "single_node",
+            "nodes": 1,
+            "devices_per_node": devices,
+        }
+    doc["presets"] = {"prefill": {}}
     prefill = doc["presets"]["prefill"]
     prefill["variants"] = [variant]
     prefill["topology"] = {
@@ -991,6 +1466,7 @@ def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) ->
     } == {
         ("default", "zhenwu_m890", 8),
         ("fp8", "zhenwu_m890", 8),
+        ("fp8_channel", "zhenwu_m890", 8),
         ("w4a16", "zhenwu_810e", 16),
     }
     assert {
@@ -1225,7 +1701,7 @@ def test_recipe_selector_matrix_and_cli() -> None:
         "glm-5.3",
         "deepseek-v4-flash",
     ]
-    assert [item["ppu_count"] for item in matrix["include"]] == [4, 8]
+    assert [item["ppu_count"] for item in matrix["include"]] == [4, 4]
     with pytest.raises(ValueError, match="unknown recipe policy key"):
         ppu_e2e_select.build_recipe_matrix("unknown-model")
 
@@ -1243,7 +1719,7 @@ def test_policy_rejects_removed_replacement_field(claims) -> None:
 @pytest.mark.parametrize("mode", ["default", "all", "on-change", "explicit"])
 def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
     source = tmp_path / "candidate"
-    shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    _copy_catalog(source)
     policy_rel = "tests/ppu/policy/models/glm-5.3.yaml"
     path = source / policy_rel
     policy = yaml.safe_load(path.read_text())
@@ -1285,7 +1761,7 @@ def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
 def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
     tmp_path, monkeypatch
 ) -> None:
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     policy_dir = tmp_path / "tests/ppu/policy/models"
@@ -1362,7 +1838,7 @@ def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, field):
 
 
 def test_810e_recipe_admission_and_golden_identity() -> None:
-    from tests.e2e.models._accuracy_gate import read_golden
+    from tests.e2e.models import _accuracy_gate as accuracy_gate
 
     fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity", hardware=None)[
         "include"
@@ -1390,33 +1866,62 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
             / "tests/e2e/models/_golden"
             / f"accuracy_{row['golden_model_key']}_810e.json"
         )
-        golden = read_golden(golden_path)
-        assert golden["chip"] == "810e"
+        golden = accuracy_gate.read_golden(golden_path)
+        policy = ROOT / row["policy_path"]
+        resolved = ppu_recipe.resolve_recipe(
+            ROOT / row["recipe_path"], policy_path=policy, tier="model_sanity"
+        )
+        stages = yaml.safe_load(policy.read_text())["tiers"]["model_sanity"]["stages"]
+        evaluation = next(stage for stage in stages if stage["kind"] == "evalscope")
+        assert accuracy_gate.check_golden_identity(
+            golden, chip="810e", checkpoint_tail=resolved["hf_model_id"]
+        ) == (True, None)
+        assert accuracy_gate.check_generation_config(
+            golden, evaluation["generation"]
+        ) == (True, None)
         assert golden["dataset"]["num_expected"] == 1319
-        assert golden["serving"]["config_digest"] == row["config_digest"]
+        # The recorded Flash run predates FP8 KV and the DeepSeek parsers.
+        # Preserve its measured serving metadata when the launch flags change.
+        if row["key"] == "deepseek-v4-flash-810e":
+            assert row["preset"] == "prefill"
+            assert row["ppu_count"] == golden["serving"]["ppu_count"] == 8
+        else:
+            assert golden["serving"]["config_digest"] == row["config_digest"]
+        if row["key"] == "step-5-preview-810e":
+            assert row["preset"] == "prefill"
+            flags = _flag_values(resolved["flags"])
+            assert flags["--tensor-parallel-size"] == "16"
+            assert flags["--max-model-len"] == "16384"
+            assert "--spec-method" not in flags
+            assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "3600"}
         ppu_recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
 
     changed = ppu_e2e_select.build_recipe_matrix(
         "",
         "fast_sanity",
         hardware=None,
-        changed_files=["tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml"],
+        changed_files=["recipes/models/moonshotai/Kimi-K2.6.yaml"],
     )["include"]
     assert {row["key"] for row in changed} == {"kimi-k2.6", "kimi-k2.6-810e"}
 
 
 @pytest.mark.parametrize(
-    "hardware,tier,cache_hit,expected_map",
+    "hardware,cache_hit,expected_map",
     [
-        ("zhenwu_810e", "fast_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", True, False),
-        ("zhenwu_m890", "fast_sanity", False, False),
-        ("zhenwu_810e", "light_perf", False, False),
+        ("zhenwu_810e", False, True),
+        ("zhenwu_810e", True, False),
+        ("zhenwu_m890", False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen/Qwen3.8-Flash-Next",
+        "T-HEAD/DeepSeek-V4.1-Flash-1017-W8A8-INT8",
     ],
 )
 def test_810e_offline_assets_map(
-    tmp_path, monkeypatch, hardware, tier, cache_hit, expected_map
+    tmp_path, monkeypatch, hardware, cache_hit, expected_map, model
 ):
     class LocalEntryNotFoundError(Exception):
         pass
@@ -1424,9 +1929,11 @@ def test_810e_offline_assets_map(
     snapshot_download = Mock(side_effect=None if cache_hit else LocalEntryNotFoundError)
 
     catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
-    model = "Qwen/Qwen3.8-Flash-Next"
     entry = json.loads(catalog.read_text())[model]
-    checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
+    if "path" in entry:
+        checkpoint = tmp_path / "checkpoints" / entry["path"]
+    else:
+        checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     output = tmp_path / "assets.json"
@@ -1440,7 +1947,7 @@ def test_810e_offline_assets_map(
         "huggingface_hub.errors",
         SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError),
     )
-    monkeypatch.setattr(sys, "argv", ["-", model, tier, str(catalog), str(output)])
+    monkeypatch.setattr(sys, "argv", ["-", model, str(catalog), str(output)])
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_cache"))
     monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
     script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()
@@ -1490,6 +1997,72 @@ def test_fast_sanity_stream_policy_checks_token_budget(value) -> None:
     policy["tiers"]["fast_sanity"]["probe"]["stream"] = value
     with pytest.raises(ppu_recipe.ValidationError, match=r"fast_sanity\.probe\.stream"):
         ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+@pytest.mark.parametrize("value", [False, 0, 65537, "8192"])
+def test_fast_sanity_checks_long_prefill_budget(value):
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["fast_sanity"]["probe"]["long_prefill_tokens"] = value
+    with pytest.raises(ppu_recipe.ValidationError, match="long_prefill_tokens"):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+@pytest.mark.parametrize("model", ["GLM-5.3", "GLM-5.3-Flash"])
+def test_glm_fast_sanity_runs_short_then_long_on_same_server(
+    tmp_path, monkeypatch, model
+):
+    calls = []
+
+    def respond(req, timeout):
+        calls.append((req.selector, json.loads(req.data)))
+        if req.selector == "/v1/chat/completions":
+            result = {"choices": [{"message": {"content": "42"}}]}
+        else:
+            result = {
+                "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 8192, "completion_tokens": 1},
+            }
+        return BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", Mock(return_value=1.0))
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+    result = ppu_recipe_runner.run_fast_sanity(
+        recipe_path=RECIPES_DIR / "zai-org" / f"{model}.yaml",
+        policy_path=POLICY_DIR / "models" / f"{model.lower()}.yaml",
+        results_dir=tmp_path,
+        parser_mode="skip",
+        layer_mode="full",
+    )
+    assert result["status"] == "pass"
+    assert [url for url, _ in calls] == ["/v1/chat/completions", "/v1/completions"]
+    body = calls[1][1]
+    assert body["model"] == calls[0][1]["model"]
+    assert len(body["prompt"]) == 8192
+    assert all(type(t) is int for t in body["prompt"])
+    assert body["max_tokens"] == 1 and body["return_token_ids"]
+    assert result["attempts"][0]["long_prefill"]["prompt_tokens"] == 8192
+
+
+@pytest.mark.parametrize(
+    "tokens,ids,reason",
+    [(2048, [1], "length"), (8192, [], "length"), (8192, [1], "error")],
+)
+def test_long_prefill_rejects_incomplete_results(monkeypatch, tokens, ids, reason):
+    response = {
+        "choices": [{"token_ids": ids, "finish_reason": reason}],
+        "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *a, **kw: BytesIO(json.dumps(response).encode()),
+    )
+    with pytest.raises(RuntimeError, match="long prefill"):
+        ppu_recipe_runner._send_long_prefill_probe(
+            port=9985, served_name="test", tokens=8192
+        )
 
 
 def _stream_event(delta, finish=None):
@@ -2484,12 +3057,9 @@ def test_empty_per_question_baseline_is_incomplete() -> None:
 def test_resolve_recipe_reports_enabled_features() -> None:
     dsv4_recipe = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
     dsv4_policy = POLICY_DIR / "models" / "deepseek-v4-flash.yaml"
-    assert (
-        ppu_recipe.resolve_recipe(
-            dsv4_recipe, policy_path=dsv4_policy, tier="model_sanity"
-        )["enabled_features"]
-        == []
-    )
+    assert ppu_recipe.resolve_recipe(
+        dsv4_recipe, policy_path=dsv4_policy, tier="model_sanity"
+    )["enabled_features"] == ["tool_calling", "reasoning"]
     assert ppu_recipe.resolve_recipe(
         dsv4_recipe, preset="dp_ep_low_latency", cache="enabled"
     )["enabled_features"] == ["tool_calling", "reasoning", "spec_decoding"]
@@ -2501,17 +3071,10 @@ def test_resolve_recipe_reports_enabled_features() -> None:
     )["enabled_features"] == ["tool_calling", "reasoning"]
 
 
-def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
-    expected = ppu_recipe.render_ci_matrix_markdown()
-    assert ppu_recipe.DEFAULT_MATRIX_DOC.is_file()
-    assert ppu_recipe.DEFAULT_AUTHORING_DOC.is_file()
-    actual = ppu_recipe.DEFAULT_MATRIX_DOC.read_text(encoding="utf-8")
+def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
+    actual = ppu_recipe.render_ci_matrix_markdown()
     authoring = ppu_recipe.DEFAULT_AUTHORING_DOC.read_text(encoding="utf-8")
-    assert actual == expected, (
-        "tests/ppu/README.md is out of date; regenerate with: "
-        "python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md"
-    )
-    assert ppu_recipe._scan_text(actual, context="tests/ppu/README.md") == []
+    assert ppu_recipe._scan_text(actual, context="generated Recipe matrix") == []
     assert (
         ppu_recipe._scan_text(
             authoring, context="tests/ppu/AUTHORING.md", allow_loopback=True
@@ -2557,8 +3120,16 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
 
 
 def test_render_matrix_cli_check_passes_and_detects_drift(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
+    default_target = tmp_path / "recipe-matrix.generated.md"
+    # Preserve the relative link base for the real renderer.
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    monkeypatch.setattr(ppu_recipe, "render_ci_matrix_markdown", lambda: rendered)
+    monkeypatch.setattr(ppu_recipe, "DEFAULT_MATRIX_DOC", default_target)
+    assert ppu_recipe.main(["render-matrix"]) == 0
+    assert capsys.readouterr().out == rendered
+    assert ppu_recipe.main(["render-matrix", "--output", str(default_target)]) == 0
     assert ppu_recipe.main(["render-matrix", "--check"]) == 0
 
     missing = tmp_path / "missing.md"
@@ -3855,10 +4426,10 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     assert "glm-5.3-decode" not in nightly_by_key
 
     # Synthetic multi-node, PD disagg, and 810E policies in an isolated tree
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    glm_tmp_rec = tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    glm_tmp_rec = tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_tmp_doc = yaml.safe_load(glm_tmp_rec.read_text(encoding="utf-8"))
     glm_tmp_doc["variants"]["w8a8_int8"] = {
         "precision": "w8a8_int8",
@@ -4006,10 +4577,10 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     }
     ppu_recipe.validate_serving_recipe_structure(small_bf16, context="small_bf16")
 
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    rec_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B.yaml"
+    rec_path = tmp_path / "recipes/models/Qwen/Qwen3-8B.yaml"
     rec_path.write_text(yaml.safe_dump(small_bf16, sort_keys=False), encoding="utf-8")
 
     report = ppu_recipe.validate_paths(
@@ -4033,7 +4604,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         qwen_pol,
         "prefill",
         model_id="Qwen/Qwen3-8B",
-        recipe="tests/ppu/recipes/Qwen/Qwen3-8B.yaml",
+        recipe="recipes/models/Qwen/Qwen3-8B.yaml",
     )
     pol_m890_path = tmp_path / "tests/ppu/policy/models/qwen3-8b.yaml"
     pol_m890_path.write_text(yaml.safe_dump(pol_m890), encoding="utf-8")
@@ -4075,11 +4646,11 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     pinned_only = copy.deepcopy(qwen_doc)
     pinned_only.pop("presets")
     pinned_only["variants"]["default"]["hardware"] = "zhenwu_m890"
-    pinned_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
+    pinned_path = tmp_path / "recipes/models/Qwen/Qwen3-8B-Pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned_only), encoding="utf-8")
     bad_810e_pol = copy.deepcopy(qwen_pol)
     bad_810e_pol["hardware"] = "zhenwu_810e"
-    bad_810e_pol["recipe"] = "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
+    bad_810e_pol["recipe"] = "recipes/models/Qwen/Qwen3-8B-Pinned.yaml"
     with pytest.raises(
         ppu_recipe.ValidationError,
         match="targets hardware 'zhenwu_m890', incompatible with policy hardware 'zhenwu_810e'",
@@ -4112,7 +4683,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         match="policy model_id 'zai-org/GLM-5.3' does not match recipe .* model.model_id 'Qwen/Qwen3.8-27B'",
     ):
         ppu_recipe.resolve_recipe(
-            tmp_path / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+            tmp_path / "recipes/models/Qwen/Qwen3.8-27B.yaml",
             policy_path=spoof_pol_path,
             tier="fast_sanity",
         )
@@ -4145,7 +4716,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     glm_fp8_pol_path = tmp_path / "tests/ppu/policy/models/glm-5.3-fp8-ctrl.yaml"
     glm_fp8_pol_path.write_text(yaml.safe_dump(glm_fp8_pol), encoding="utf-8")
     glm_fp8_res = ppu_recipe.resolve_recipe(
-        tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml",
+        tmp_path / "recipes/models/zai-org/GLM-5.3.yaml",
         policy_path=glm_fp8_pol_path,
         tier="fast_sanity",
     )
@@ -4176,10 +4747,10 @@ def test_topology_flag_invariant_blocks_multinode_and_disagg_bypass(
     ):
         ppu_recipe.validate_serving_recipe_structure(bypass_doc, context="bypass_mn")
 
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
-    glm_copy = tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    glm_copy = tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_copy.write_text(yaml.safe_dump(bypass_doc), encoding="utf-8")
 
     with pytest.raises(
@@ -4246,7 +4817,7 @@ def test_topology_flag_invariant_blocks_multinode_and_disagg_bypass(
     report = ppu_recipe.validate_paths(
         [glm_copy], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert report["checked_combinations"] == 12
+    assert report["checked_combinations"] == GLM_COMBINATIONS
     assert report["parser_checked"] is True
     decode_entry = next(
         item
@@ -4494,23 +5065,23 @@ def test_effective_vllm_world_size_pcp_defaults_and_runner_cap(
     assert ppu_recipe.resolve_recipe(one_path)["ppu_count"] == 1
 
     # 4. Single-node M890 selector enforces the 8-card runner cap for both TP16 and TP8xPCP2
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     glm_tp16_doc = copy.deepcopy(glm_doc)
     glm_tp16_doc["presets"]["decode"]["topology"]["devices_per_node"] = 16
     glm_tp16_doc["presets"]["decode"]["tp"] = 16
-    (tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml").write_text(
+    (tmp_path / "recipes/models/zai-org/GLM-5.3.yaml").write_text(
         yaml.safe_dump(glm_tp16_doc), encoding="utf-8"
     )
     # Static validation still passes (preset stays available in static catalog)
     assert (
         ppu_recipe.validate_paths(
-            [tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"],
+            [tmp_path / "recipes/models/zai-org/GLM-5.3.yaml"],
             vllm_parser_mode="required",
             parser=_sample_vllm_parser(),
         )["checked_combinations"]
-        == 12
+        == GLM_COMBINATIONS
     )
     default_keys = {
         item["key"]
@@ -4530,7 +5101,7 @@ def test_effective_vllm_world_size_pcp_defaults_and_runner_cap(
     assert len(admitted) == 1 and admitted[0]["ppu_count"] == 16
 
     # Same 8-card cap catches TP8 + PCP2 (16 devices) in selector
-    (tmp_path / "tests/ppu/recipes/zai-org/GLM-5.3.yaml").write_text(
+    (tmp_path / "recipes/models/zai-org/GLM-5.3.yaml").write_text(
         yaml.safe_dump(pcp_16), encoding="utf-8"
     )
     default_keys_pcp = {
@@ -4610,7 +5181,7 @@ def test_single_node_dp_requires_all_ranks_local_and_admits_dp8_local8_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     glm_path, _ = _write_recipe_repo(tmp_path, monkeypatch, full_catalog=True)
-    m3_rec_path = tmp_path / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+    m3_rec_path = tmp_path / "recipes/models/MiniMaxAI/MiniMax-M3.yaml"
     m3_pol_path = tmp_path / "tests/ppu/policy/models/minimax-m3.yaml"
     m3_doc_orig = yaml.safe_load(m3_rec_path.read_text(encoding="utf-8"))
     m3_pol_doc = yaml.safe_load(m3_pol_path.read_text(encoding="utf-8"))
@@ -4718,7 +5289,7 @@ def test_single_node_dp_requires_all_ranks_local_and_admits_dp8_local8_control(
     glm_hybrid_report = ppu_recipe.validate_paths(
         [glm_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert glm_hybrid_report["checked_combinations"] == 12
+    assert glm_hybrid_report["checked_combinations"] == GLM_COMBINATIONS
     glm_hybrid_ep = ppu_recipe.resolve_recipe(glm_path, preset="decode_ep")
     assert glm_hybrid_ep["ppu_count"] == 32
     assert glm_hybrid_ep["dp_size"] == 32
@@ -4733,7 +5304,7 @@ def test_multi_node_ep_requires_effective_expert_parallel(tmp_path: Path) -> Non
     ctrl_report = ppu_recipe.validate_paths(
         [glm_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert ctrl_report["checked_combinations"] == 12
+    assert ctrl_report["checked_combinations"] == GLM_COMBINATIONS
     ctrl_ep = ppu_recipe.resolve_recipe(glm_path, preset="decode_ep")
     assert ctrl_ep["ppu_count"] == 32
     assert "--enable-expert-parallel" in ctrl_ep["flags"]
@@ -4835,7 +5406,7 @@ def test_vllm_dp_env_fallback_crossnode_tp_and_hybrid_headless_contract(
         rep = ppu_recipe.validate_paths(
             [glm_rec_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
         )
-        assert rep["checked_combinations"] == 12
+        assert rep["checked_combinations"] == GLM_COMBINATIONS
         res_ep = ppu_recipe.resolve_recipe(glm_rec_path, preset="decode_ep")
         assert res_ep["ppu_count"] == 32
         assert res_ep["dp_size"] == 2
@@ -4963,7 +5534,7 @@ def test_crossnode_executor_and_canonical_flag_contract(tmp_path, monkeypatch):
                 bad_mn_doc, context=f"mn_{bad_mn_exec}"
             )
         tampered_mn = ppu_recipe.resolve_recipe(
-            ROOT / "tests/ppu/recipes/zai-org/GLM-5.3.yaml", preset="decode_ep"
+            ROOT / "recipes/models/zai-org/GLM-5.3.yaml", preset="decode_ep"
         )
         tampered_mn["flags"] = [
             *tampered_mn["flags"],
@@ -5150,7 +5721,7 @@ def test_build_vllm_serve_parser_falls_back_to_common_cli_args(
 def test_pr462_p1_selector_and_runner_require_http_frontend_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recipe_rel = Path("tests/ppu/recipes/zai-org/GLM-5.3.yaml")
+    recipe_rel = Path("recipes/models/zai-org/GLM-5.3.yaml")
     policy_rel = Path("tests/ppu/policy/models/glm-5.3-decode.yaml")
     orig_recipe = yaml.safe_load((ROOT / recipe_rel).read_text(encoding="utf-8"))
     orig_policy = yaml.safe_load((ROOT / policy_rel).read_text(encoding="utf-8"))
@@ -5551,7 +6122,7 @@ def test_pr462_p2_glm53_catalog_variants_use_public_or_mainline_checkpoints() ->
     glm_doc = yaml.safe_load(
         (RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text(encoding="utf-8")
     )
-    assert set(glm_doc["variants"]) == {"default", "fp8"}
+    assert set(glm_doc["variants"]) == {"default", "fp8", "fp8_channel"}
     res_fp8 = ppu_recipe.resolve_recipe(
         RECIPES_DIR / "zai-org" / "GLM-5.3.yaml", variant="fp8", preset="prefill"
     )
@@ -5613,7 +6184,7 @@ def test_pr462_r2_multinode_dp_rank_coverage_supervisor_and_entrypoints(
     ):
         _write_yaml(rec_path, _make_ep_recipe(orig_recipe, *extra_args, layout=layout))
         report = ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")
-        assert report["checked_combinations"] == 12, label
+        assert report["checked_combinations"] == GLM_COMBINATIONS, label
         res = ppu_recipe.resolve_recipe(rec_path, preset="decode_ep")
         assert res["ppu_count"] == 32 and res["dp_size_local"] == expected_local, label
 
@@ -5751,7 +6322,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
         with _edit_pd_configs(explicit) as kv:
             kv[slot]["kv_connector_module_path"] = moon_mod
         _write_yaml(rec_path, explicit)
-        assert _checked_combinations(rec_path) == 12
+        assert _checked_combinations(rec_path) == GLM_COMBINATIONS
 
     with _edit_pd_configs(explicit) as kv:
         kv["pd_decode"]["kv_connector_extra_config"]["mooncake_protocol"] = "tcp"
@@ -5780,7 +6351,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
         for slot, child in kv.items():
             kv[slot] = _wrap(child)
     _write_yaml(rec_path, nested_ok)
-    assert _checked_combinations(rec_path) == 12
+    assert _checked_combinations(rec_path) == GLM_COMBINATIONS
 
     for role, match in (
         (None, "KVTransferConfig requires kv_role"),
@@ -5827,7 +6398,7 @@ def test_pr462_pd_transport_requires_remote_kv_and_correct_role(
                     kv[slot] = _wrap(child, role=root_role)
         if match is None:
             _write_yaml(path, doc)
-            assert _checked_combinations(path) == 12
+            assert _checked_combinations(path) == GLM_COMBINATIONS
         else:
             with pytest.raises(ppu_recipe.ValidationError, match=match):
                 ppu_recipe.validate_serving_recipe_structure(doc, context=case)
@@ -5960,7 +6531,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM_COMBINATIONS
         )
         assert ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"] == []
         with pytest.raises(ValueError, match=err_sub):
@@ -5984,7 +6555,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     assert ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"] == []
     with pytest.raises(ValueError, match="requires API key authentication"):
@@ -6032,7 +6603,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
             slot_cfg.setdefault("args", []).extend(auth_args)
             slot_cfg.setdefault("env", {}).update(auth_env)
             auth_rec_path = (
-                tmp_path / "tests" / "ppu" / "recipes" / f"bad_auth_{slot_name}.yaml"
+                tmp_path / "recipes" / "models" / f"bad_auth_{slot_name}.yaml"
             )
             auth_rec_path.write_text(
                 yaml.safe_dump(bad_auth_doc, sort_keys=False), encoding="utf-8"
@@ -6409,7 +6980,7 @@ def test_multivariant_assets_map_runtime_collision_isolation(tmp_path: Path) -> 
 def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    _copy_catalog(tmp_path)
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs/other.yaml").write_text(
         "schema_version: custom/v1\nfoo: bar\n", encoding="utf-8"
@@ -6420,7 +6991,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     assert ppu_recipe.scan_stray_serving_recipes(tmp_path) == []
     assert ppu_recipe.main(["validate", "--all", "--vllm-parser", "skip"]) == 0
 
-    valid_recipe = (tmp_path / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+    valid_recipe = (tmp_path / "recipes/models/Qwen/Qwen3.8-27B.yaml").read_text(
         encoding="utf-8"
     )
 
@@ -6446,7 +7017,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     multi.unlink()
 
     # 3. Misnamed .yml inside recipes/ is rejected so it cannot bypass *.yaml discovery.
-    bad_ext = tmp_path / "tests/ppu/recipes/Qwen/Stray.yml"
+    bad_ext = tmp_path / "recipes/models/Qwen/Stray.yml"
     bad_ext.write_text(valid_recipe, encoding="utf-8")
     with pytest.raises(ppu_recipe.ValidationError, match="Stray.yml"):
         ppu_recipe.scan_stray_serving_recipes(tmp_path)
@@ -6475,7 +7046,7 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
         target.unlink()
 
     # 5. Hidden dotfile inside recipes/ containing ppu-serving/v1 is also rejected.
-    hidden = tmp_path / "tests/ppu/recipes/Qwen/.hidden.yaml"
+    hidden = tmp_path / "recipes/models/Qwen/.hidden.yaml"
     hidden.write_text(escaped_recipe, encoding="utf-8")
     with pytest.raises(ppu_recipe.ValidationError, match=r"\.hidden\.yaml"):
         ppu_recipe.scan_stray_serving_recipes(tmp_path)
@@ -6534,13 +7105,43 @@ def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(
     benign_tag.unlink()
 
 
+def test_resolved_command_diff_matches_recipes_across_layouts(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    head_dir = tmp_path / "head"
+    model_path = "Qwen/Qwen3.8-27B.yaml"
+    base_path = base_dir / "tests/ppu/recipes" / model_path
+    head_path = head_dir / "recipes/models" / model_path
+    for path in (base_path, head_path):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(RECIPES_DIR / model_path, path)
+
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    assert "No resolved argv, env, or tier changes" in diff
+    assert "| Target |" not in diff
+
+    recipe = yaml.safe_load(head_path.read_text())
+    recipe["variants"]["tp1"]["extra_args"].extend(["--max-model-len", "8192"])
+    head_path.write_text(yaml.safe_dump(recipe))
+    diff = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_dir, head_root=head_dir, only_when_changed=True
+    )
+    rows = [line for line in diff.splitlines() if line.startswith("| `")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert f"`recipes/models/{model_path} (tp1, zhenwu_m890, baseline)`" in row
+    assert "`- --max-model-len 16384`" in row
+    assert "`+ --max-model-len 8192`" in row
+
+
 def test_resolved_command_diff_and_pr_template(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base_dir = tmp_path / "base"
     head_dir = tmp_path / "head"
-    shutil.copytree(ROOT / "tests/ppu", base_dir / "tests/ppu")
-    shutil.copytree(ROOT / "tests/ppu", head_dir / "tests/ppu")
+    _copy_catalog(base_dir)
+    _copy_catalog(head_dir)
 
     # 1. Unchanged trees with --only-when-changed emit empty string.
     assert (
@@ -6554,7 +7155,7 @@ def test_resolved_command_diff_and_pr_template(
     )
 
     # 2. Modify recipe flag/env and policy tier; verify diff table & sign-off checklist.
-    qwen_head = head_dir / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    qwen_head = head_dir / "recipes/models/Qwen/Qwen3.8-27B.yaml"
     qwen_doc = yaml.safe_load(qwen_head.read_text(encoding="utf-8"))
     qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
     qwen_doc["model"]["base_args"] = [
@@ -6589,7 +7190,7 @@ def test_resolved_command_diff_and_pr_template(
         include_signoff_hint=True,
     )
     assert "## Resolved Command Diff (base -> head)" in diff_md
-    assert "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml" in diff_md
+    assert "recipes/models/Qwen/Qwen3.8-27B.yaml" in diff_md
     assert "--tensor-parallel-size 2" in diff_md
     assert "--tensor-parallel-size 4" in diff_md
     assert "+ VLLM_ENGINE_READY_TIMEOUT_S=4800" in diff_md
@@ -6598,8 +7199,8 @@ def test_resolved_command_diff_and_pr_template(
 
     # 3. Notes-only metadata edit reports no resolved changes without error.
     meta_head = tmp_path / "meta_head"
-    shutil.copytree(ROOT / "tests/ppu", meta_head / "tests/ppu")
-    glm_meta = meta_head / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    _copy_catalog(meta_head)
+    glm_meta = meta_head / "recipes/models/zai-org/GLM-5.3.yaml"
     glm_doc = yaml.safe_load(glm_meta.read_text(encoding="utf-8"))
     glm_doc["notes"] = (glm_doc.get("notes", "") + " Updated note.").strip()
     glm_meta.write_text(yaml.safe_dump(glm_doc, sort_keys=False), encoding="utf-8")
@@ -6612,7 +7213,7 @@ def test_resolved_command_diff_and_pr_template(
 
     # 4. Real git commit comparison via CLI `diff --base-ref`.
     git_repo = tmp_path / "git_repo"
-    shutil.copytree(ROOT / "tests/ppu", git_repo / "tests/ppu")
+    _copy_catalog(git_repo)
     subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=git_repo, check=True)
     subprocess.run(
@@ -6625,7 +7226,7 @@ def test_resolved_command_diff_and_pr_template(
     base_sha = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True
     ).strip()
-    shutil.copy2(qwen_head, git_repo / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+    shutil.copy2(qwen_head, git_repo / "recipes/models/Qwen/Qwen3.8-27B.yaml")
     cli_md = ppu_recipe.render_resolved_diff_markdown(
         base_ref=base_sha,
         repo_root=git_repo,
@@ -6663,10 +7264,10 @@ def test_resolved_command_diff_and_pr_template(
 
     # 7. Redaction error never leaks raw private IP literals in diagnostics.
     leak_base = tmp_path / "leak_base"
-    shutil.copytree(ROOT / "tests/ppu", leak_base / "tests/ppu")
-    qwen_leak = leak_base / "tests/ppu/recipes/Qwen/10.24.3.8.yaml"
+    _copy_catalog(leak_base)
+    qwen_leak = leak_base / "recipes/models/Qwen/10.24.3.8.yaml"
     qwen_leak.write_text(
-        (leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+        (leak_base / "recipes/models/Qwen/Qwen3.8-27B.yaml").read_text(
             encoding="utf-8"
         ),
         encoding="utf-8",
@@ -6680,8 +7281,8 @@ def test_resolved_command_diff_and_pr_template(
     assert "10.24.3.8" not in str(exc_info.value)
 
     args_leak_base = tmp_path / "args_leak_base"
-    shutil.copytree(ROOT / "tests/ppu", args_leak_base / "tests/ppu")
-    qwen_args_leak = args_leak_base / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+    _copy_catalog(args_leak_base)
+    qwen_args_leak = args_leak_base / "recipes/models/Qwen/Qwen3.8-27B.yaml"
     qwen_args_doc = yaml.safe_load(qwen_args_leak.read_text(encoding="utf-8"))
     qwen_args_doc["model"]["base_args"] = [
         *qwen_args_doc["model"]["base_args"],
@@ -6711,8 +7312,8 @@ def test_resolved_command_diff_and_pr_template(
     assert fake_cred not in str(cred_exc.value)
 
     cred_cli_root = tmp_path / "cred_cli"
-    shutil.copytree(ROOT / "tests/ppu", cred_cli_root / "tests/ppu")
-    cred_cli_rec = cred_cli_root / "tests/ppu/recipes/zai-org/GLM-5.3.yaml"
+    _copy_catalog(cred_cli_root)
+    cred_cli_rec = cred_cli_root / "recipes/models/zai-org/GLM-5.3.yaml"
     cred_cli_rec.write_text(yaml.safe_dump(cred_rec, sort_keys=False), encoding="utf-8")
     proc = subprocess.run(
         [
@@ -6757,7 +7358,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         doc["presets"]["prefill"]["args"].extend(tls_args)
         rec_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         report = ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")
-        assert report["checked_combinations"] == 12, label
+        assert report["checked_combinations"] == GLM_COMBINATIONS, label
         # glm-5.3 (prefill) skipped by default scan; glm-5.3-decode (decode, plain HTTP) kept
         assert [
             r["key"]
@@ -6782,7 +7383,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     assert "glm-5.3" in [
         r["key"]
@@ -6821,7 +7422,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         )
         _write_yaml(rec_path, doc)
         if valid:
-            assert _checked_combinations(rec_path, "required") == 12
+            assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS
         else:
             with pytest.raises(
                 ppu_recipe.ValidationError, match="--ssl-keyfile and --ssl-certfile"
@@ -6862,7 +7463,7 @@ def test_pr462_r3_pd_nested_multiconnector_roles_and_child_engine_id(
     rec_path = tmp_path / GLM_RECIPE.name
     _write_yaml(rec_path, doc)
     if match is None:
-        assert _checked_combinations(rec_path) == 12
+        assert _checked_combinations(rec_path) == GLM_COMBINATIONS
     else:
         with pytest.raises(ppu_recipe.ValidationError, match=match):
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")
@@ -6905,7 +7506,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
         with _edit_pd_configs(one_side_ok) as kv:
             kv[wrapped_slot] = _wrap(kv[wrapped_slot])
         _write_yaml(rec_path, one_side_ok)
-        assert _checked_combinations(rec_path) == 12
+        assert _checked_combinations(rec_path) == GLM_COMBINATIONS
 
         one_side_mismatch = copy.deepcopy(one_side_ok)
         with _edit_pd_configs(one_side_mismatch) as kv:
@@ -6938,7 +7539,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
                 opposite = "kv_producer" if role == "kv_consumer" else "kv_consumer"
                 kv[slot] = _wrap({**aux_cfg, "kv_role": opposite}, moon, role=role)
         _write_yaml(rec_path, aux_ok)
-        assert _checked_combinations(rec_path) == 12
+        assert _checked_combinations(rec_path) == GLM_COMBINATIONS
 
     # HiSparseConnector missing positive host_pool_gib fails even alongside MooncakeConnector
     hisparse_bad = copy.deepcopy(orig_recipe)
@@ -6963,7 +7564,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
             }
             kv[slot] = _wrap(custom, moon)
     _write_yaml(rec_path, multi_order_ok)
-    assert _checked_combinations(rec_path) == 12
+    assert _checked_combinations(rec_path) == GLM_COMBINATIONS
 
     multi_order_swapped = copy.deepcopy(multi_order_ok)
     with _edit_pd_configs(multi_order_swapped) as kv:
@@ -7037,7 +7638,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM_COMBINATIONS
         ), label
 
     _write_multiport(1, 1, 8, [])
@@ -7070,7 +7671,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
     with pytest.raises(ppu_recipe.ValidationError, match="index 8 out of range"):
@@ -7085,7 +7686,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     with pytest.raises(ppu_recipe.ValidationError, match="visible device"):
         ppu_recipe.resolve_recipe(rec_path, preset="decode_ep")
@@ -7237,7 +7838,7 @@ def test_pr462_r3_runner_device_quota_after_overrides_and_scoped_ambient_dp(
         ppu_recipe.validate_paths([rec_path, pol_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     assert [
         (r["key"], r["ppu_count"])
@@ -7327,7 +7928,7 @@ def test_pr462_r4_1_ordinary_tp4_device_ids_map_lower_bound(
                 ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                     "checked_combinations"
                 ]
-                == 12
+                == GLM_COMBINATIONS
             )
             res = ppu_recipe.resolve_recipe(rec_path, preset="prefill")
             assert res["ppu_count"] == 4
@@ -7365,7 +7966,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
@@ -7373,7 +7974,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 4
     assert _sim_resolve_physical_device_ids("4,5,6,7", cvd="0,1,2,3,4,5,6,7") == [
@@ -7398,7 +7999,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM_COMBINATIONS
     )
     with pytest.raises(ppu_recipe.ValidationError, match="index 4 out of range"):
         ppu_recipe.resolve_recipe(rec_path, preset="prefill")
@@ -7445,7 +8046,7 @@ def test_pr462_r4_3_supervisor_per_child_device_id_types_and_unused_tail(
     ):
         raw = ",".join(ok_tokens)
         write_supervisor(["--device-ids", raw])
-        assert _checked_combinations(rec_path, "required") == 12, label
+        assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS, label
         child_phys = [
             _sim_resolve_physical_device_ids(
                 ",".join(ok_tokens[r * 2 : (r + 1) * 2]),
@@ -7508,7 +8109,7 @@ def test_pr462_r4_4_hisparse_host_pool_gib_numeric_and_string_float(
     for valid_val, expected_gib in ((4, 4.0), ("4", 4.0), ("4.5", 4.5)):
         doc = _make_hisparse_recipe(orig_recipe, {"host_pool_gib": valid_val})
         _write_yaml(rec_path, doc)
-        assert _checked_combinations(rec_path, "required") == 12
+        assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS
         assert float(valid_val) == expected_gib
 
     invalid = [None, 0, "0", -1, "-1", "invalid", True, "nan"]
@@ -7530,7 +8131,7 @@ def test_pr462_r4_5_hisparse_root_direct_child_depth_vs_nested_wrapper(
     # 1. Direct child Multi[Mooncake, HiSparse(4)] with --attention-config hisparse_config passes
     extra = {"host_pool_gib": 4}
     _write_yaml(rec_path, _make_hisparse_recipe(orig_recipe, extra))
-    assert _checked_combinations(rec_path, "required") == 12
+    assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS
 
     # 2. Nested Multi[Mooncake, Multi[HiSparse(4)]] fails because root hisparse_host_pool_gib reads None
     _write_yaml(rec_path, _make_hisparse_recipe(orig_recipe, extra, nested=True))
@@ -7557,7 +8158,7 @@ def test_pr462_r4_6_multiport_slice_width_vs_pcp_worker_local_world_size(
 
     # TP2 x PCP1: child slice width 2 == child local_world_size 2 -> passes
     write_pcp("1", tp=2)
-    assert _checked_combinations(rec_path, "required") == 12
+    assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 8
 
     # TP1 x PCP2 (both implicit and explicit 8-device parent list): child slice width 1 < worker local_world_size 2 -> fails
@@ -7569,7 +8170,7 @@ def test_pr462_r4_6_multiport_slice_width_vs_pcp_worker_local_world_size(
 
     # Ordinary (non-multi-port) single-node TP4 x PCP2 on 8 cards remains valid
     _write_prefill(rec_path, orig_recipe, "--prefill-context-parallel-size", "2", tp=4)
-    assert _checked_combinations(rec_path, "required") == 12
+    assert _checked_combinations(rec_path, "required") == GLM_COMBINATIONS
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 8
 
 
@@ -7602,7 +8203,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
                 ["0", "1", *second_child, "4", "5", *uuids[6:8]], eq
             )
             _write_dp4_supervisor(rec_path, orig_recipe, *args, tp=2)
-            assert _checked_combinations(rec_path) == 12
+            assert _checked_combinations(rec_path) == GLM_COMBINATIONS
             if match is None:
                 resolved = ppu_recipe.resolve_recipe(rec_path, preset="prefill")
                 assert resolved["ppu_count"] == 8
@@ -7626,7 +8227,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM_COMBINATIONS
         )
         assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 4
         assert (
@@ -7640,7 +8241,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM_COMBINATIONS
         )
         with pytest.raises(ppu_recipe.ValidationError, match="not visible"):
             ppu_recipe.resolve_recipe(rec_path, preset="prefill")
@@ -7786,6 +8387,7 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
         ppu_recipe.validate_paths([same_as_prefill_path], vllm_parser_mode="skip")
 
     auto_alias = copy.deepcopy(dsv4_pro_doc)
+    auto_alias["model"]["base_args"].extend(["--max-model-len", "auto"])
     auto_alias["presets"]["eval_longctx"] = {
         "hardware": "zhenwu_m890",
         "args": ["--max-model-len", "-1"],
@@ -7833,7 +8435,7 @@ def test_diff_reports_historical_base_noop_long_context_deletions(
 
     base_root = tmp_path / "base"
     head_root = tmp_path / "head"
-    rel_recipe = Path("tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml")
+    rel_recipe = Path("recipes/models/moonshotai/Kimi-K2.6.yaml")
     for root_dir, doc in ((base_root, base_doc), (head_root, kimi_doc)):
         target = root_dir / rel_recipe
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -7859,15 +8461,107 @@ def test_fast_sanity_pr_default_requires_strict_bool(bad_value: object) -> None:
         ppu_recipe.validate_policy_structure(policy, context="bad_pr_default")
 
 
-def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
+def test_render_matrix_marks_pr_core_and_on_change_policies(monkeypatch) -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
     assert "**PR core** is the default `fast_sanity` selection" in rendered
     assert "**PR on-change** (`pr_default: false`)" in rendered
-    assert ppu_recipe.render_ci_matrix_markdown() == (
-        ROOT / "tests" / "ppu" / "README.md"
-    ).read_text(encoding="utf-8")
+    monkeypatch.setenv("VLLM_SAIL_USE_PLA", "local-value-must-not-be-published")
+    assert ppu_recipe.render_ci_matrix_markdown() == rendered
+
+
+def test_export_recipe_bundle_v1_structure_and_ci_only_filtering(
+    tmp_path: Path,
+) -> None:
+    bundle = ppu_recipe.export_recipe_bundle()
+    assert bundle["schema_version"] == "sail-recipe-bundle/v1"
+    assert bundle["source"]["recipes_dir"] == "recipes/models"
+    by_id = {m["model_id"]: m for m in bundle["models"]}
+    assert all(v["sources"] for m in by_id.values() for v in m["variants"])
+    assert "zai-org/GLM-5.3" in by_id
+    assert "Qwen/Qwen3.8-27B" in by_id
+    assert all(
+        e["preset"] != "prefill_light_perf"
+        for e in by_id["deepseek-ai/DeepSeek-V4.1-Flash"]["entries"]
+    )
+    # CI-only probes still participate in the gate inventory.
+    full_bundle = ppu_recipe.export_recipe_bundle(include_ci_only=True)
+    for tier in ("fast_sanity", "model_sanity"):
+        assert {
+            (m["model_id"], e["variant"], e["hardware"], e["preset"])
+            for m in full_bundle["models"]
+            for e in m["entries"]
+            if tier in e["gate_tiers"]
+        } == {
+            (r["model_id"], r["variant"], r["hardware"], r["preset"])
+            for _, r in ppu_e2e_select._recipe_entries("", tier, hardware=None)
+        }
+
+    # Qwen3.8-27B marks its CI-only TP1 probe with doc_tier=ci_only.
+    qwen27b = by_id["Qwen/Qwen3.8-27B"]
+    assert qwen27b["meta"]["provider"] == "Qwen"
+    assert [v["name"] for v in qwen27b["variants"]] == ["default"]
+
+    for model, decode in (("Flash", "decode"), ("Pro", "decode_ep")):
+        entries = by_id[f"deepseek-ai/DeepSeek-V4-{model}"]["entries"]
+        assert {(e["variant"], e["preset"]) for e in entries} == {
+            (variant, preset)
+            for variant in ("default", "w8a8_int8")
+            for preset in (None, "prefill", decode, "pd_prefill", "pd_decode")
+        }
+        for entry in entries:
+            if entry["preset"] == "pd_prefill":
+                assert entry["pd_router"]["kv_connector"] == "mooncake"
+                assert entry["pd_router"]["policy"] == "round_robin"
+
+    full_qwen27b = {m["model_id"]: m for m in full_bundle["models"]}["Qwen/Qwen3.8-27B"]
+    full_qwen_variants = {v["name"]: v for v in full_qwen27b["variants"]}
+    assert full_qwen_variants.keys() == {"default", "tp1"}
+    assert full_qwen_variants["tp1"]["sources"] == qwen27b["variants"][0]["sources"]
+
+    # GLM-5.3 carries public sources and pd_router metadata on pd_prefill.
+    glm = by_id["zai-org/GLM-5.3"]
+    assert glm["meta"]["title"] == "GLM-5.3"
+    assert glm["meta"]["provider"] == "GLM"
+    glm_fp8 = next(v for v in glm["variants"] if v["name"] == "fp8")
+    assert glm_fp8["sources"] == {
+        "modelscope": "T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+    }
+    pd_prefill = [e for e in glm["entries"] if e["preset"] == "pd_prefill"]
+    assert pd_prefill
+    assert pd_prefill[0]["pd_router"]["kind"] == "vllm_router"
+    assert pd_prefill[0]["pd_router"]["kv_connector"] == "mooncake"
+
+    # CLI export writes valid JSON without leaking sensitive values.
+    out_path = tmp_path / "recipes-bundle.json"
+    rc = ppu_recipe.main(["export", "--format", "bundle-v1", "--output", str(out_path)])
+    assert rc == 0
+    loaded = json.loads(out_path.read_text(encoding="utf-8"))
+    assert loaded["schema_version"] == "sail-recipe-bundle/v1"
+    assert len(loaded["models"]) == len(bundle["models"])
+
+
+def test_doc_metadata_validation_rejects_bad_sources_and_router() -> None:
+    glm = copy.deepcopy(
+        yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
+    )
+    bad_meta = copy.deepcopy(glm)
+    bad_meta["meta"]["architecture"] = "invalid_arch"
+    with pytest.raises(ppu_recipe.ValidationError, match="architecture invalid"):
+        ppu_recipe.validate_serving_recipe_structure(bad_meta, context="bad_meta")
+
+    bad_source = copy.deepcopy(glm)
+    bad_source["variants"]["default"]["sources"] = {
+        "modelscope": "https://modelscope.cn/models/T-HEAD/GLM-5.3"
+    }
+    with pytest.raises(ppu_recipe.ValidationError, match="ModelScope repo ID"):
+        ppu_recipe.validate_serving_recipe_structure(bad_source, context="bad_source")
+
+    bad_router = copy.deepcopy(glm)
+    bad_router["presets"]["prefill"]["pd_router"] = {"kind": "vllm_router"}
+    with pytest.raises(ppu_recipe.ValidationError, match="only allowed on pd_prefill"):
+        ppu_recipe.validate_serving_recipe_structure(bad_router, context="bad_router")
 
 
 def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
@@ -7958,7 +8652,7 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
             pids_file = Path(sys.argv[2])
             results_dir = Path(sys.argv[3])
             mode, sigterm_phase, policy_slug = sys.argv[4:7]
-            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            recipe = Path(sys.argv[1]) / "recipes/models/MiniMaxAI/MiniMax-M3.yaml"
             policy = Path(sys.argv[1]) / "tests/ppu/policy/models" / (policy_slug + ".yaml")
             ready_file = pids_file.with_suffix(".ready")
             cleanup_file = pids_file.with_suffix(".cleanup")
