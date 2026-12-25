@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,7 +16,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts/ci"
 POLICY = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-BASELINE = ROOT / "tests/e2e/perf/baselines/890p/deepseek-v4.1-flash-light-perf.json"
+PREFILL_KEY = "deepseek-v4.1-flash-tp-prefill-only"
+BASELINE = ROOT / "tests/e2e/perf/baselines/890p" / f"{PREFILL_KEY}-light-perf.json"
 
 
 @pytest.fixture
@@ -34,6 +36,9 @@ def _write_policy(root, recipe_module, kind):
     recipe_path = root / policy["recipe"]
     recipe_path.parent.mkdir(parents=True)
     recipe_doc = recipe_module._load_yaml(ROOT / policy["recipe"])
+    # Reconstruct the two legacy formats without any newer benchmark presets.
+    for name in policy["tiers"]["light_perf"]["presets"]:
+        del recipe_doc["presets"][name]
     cases = [
         "prefill_4k=4096",
         "prefill_16k=16384",
@@ -46,7 +51,6 @@ def _write_policy(root, recipe_module, kind):
         "max_num_seqs": 1,
     }
     if kind == "groups":
-        recipe_doc["presets"].pop("prefill_light_perf", None)
         policy["tiers"]["light_perf"] = {
             "groups": {"prefill": {**limits, "cases": cases}}
         }
@@ -356,6 +360,57 @@ def test_legacy_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
     ]
 
 
+def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
+    recipe, _ = modules
+    policy = recipe._load_yaml(POLICY)
+    resolved = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                str(CI_DIR / "ppu_recipe.py"),
+                "resolve",
+                "--recipe",
+                str(ROOT / policy["recipe"]),
+                "--policy",
+                str(POLICY),
+                "--tier",
+                "light_perf",
+                "--preset",
+                "TP_prefill_only",
+                "--model-dir",
+                str(tmp_path),
+            ],
+            text=True,
+        )
+    )
+    assert resolved["preset"] == "TP_prefill_only"
+    assert resolved["preset"] in policy["tiers"]["light_perf"]["presets"]
+    prefill = resolved["argv"]
+    assert (
+        prefill
+        == recipe.resolve_recipe(
+            ROOT / policy["recipe"], preset="TP_prefill_only", model_dir=tmp_path
+        )["argv"]
+    )
+    assert prefill[:5] == ["vllm", "bench", "forward", "--model", str(tmp_path)]
+    assert "--exclude-sampler" in prefill
+    assert prefill[prefill.index("--load-format") + 1] == "dummy"
+    assert "--no-enable-prefix-caching" in prefill
+    assert "--tool-call-parser" not in prefill
+    assert "--engram-config" in prefill
+    assert prefill[prefill.index("--gpu-memory-utilization") + 1] == "0.80"
+    assert "--max-model-len=102528" in prefill
+    assert not any(arg.startswith("--kv-cache-memory-bytes") for arg in prefill)
+    assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
+        "prefill_4k=4096",
+        "prefill_16k=16384",
+        "prefill_32k=32768",
+        "prefill_64k=65536",
+        "prefill_100k=102400",
+    ]
+
+
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
     recipe, _ = modules
     policy = recipe._load_yaml(POLICY)
@@ -365,10 +420,82 @@ def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
     model_recipe = tmp_path / "prefill.yaml"
     model_recipe.write_text(yaml.safe_dump(doc))
     policy["recipe"] = model_recipe.name
-    with pytest.raises(recipe.ValidationError, match="requires a TP recipe"):
+    with pytest.raises(recipe.ValidationError, match="TP requires tensor parallelism"):
         recipe.validate_policy_structure(
             policy, context="light_perf", base_dir=tmp_path
         )
+
+
+def test_variant_command_overrides_preset_command(tmp_path, modules):
+    recipe, _ = modules
+    model, _ = _write_policy(tmp_path, recipe, "preset")
+    doc = recipe._load_yaml(model)
+    preset = doc["presets"]["prefill_light_perf"]
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--case",
+        "probe=1",
+        "--routing",
+        "zipf",
+        "--output-json",
+        "prefill.json",
+    ]
+    preset["variant_overrides"] = {"default": {"command": command}}
+    fixture = tmp_path / "recipe.yaml"
+    fixture.write_text(yaml.safe_dump(doc))
+    resolved = recipe.resolve_recipe(fixture, preset="prefill_light_perf")
+    argv = resolved["argv"]
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "--case"] == ["probe=1"]
+    assert (
+        resolved["config_digest"]
+        != recipe.resolve_recipe(model, preset="prefill_light_perf")["config_digest"]
+    )
+
+
+@pytest.mark.parametrize(
+    "command,error",
+    [
+        (["vllm", "serve"], "vllm bench forward"),
+        (
+            ["vllm", "bench", "forward", "--output-json", "../prefill.json"],
+            "prefill.json",
+        ),
+        (
+            ["vllm", "bench", "forward", "--output-json", "prefill.json"],
+            "at least one --case",
+        ),
+        (
+            [
+                "vllm",
+                "bench",
+                "forward",
+                "--case",
+                "same=1",
+                "--case",
+                "same=2",
+                "--output-json",
+                "prefill.json",
+            ],
+            "unique NAME=SHAPE",
+        ),
+    ],
+)
+@pytest.mark.parametrize("variant_override", [False, True])
+def test_prefill_preset_rejects_invalid_command(
+    tmp_path, modules, command, error, variant_override
+):
+    recipe, _ = modules
+    model, _ = _write_policy(tmp_path, recipe, "preset")
+    doc = recipe._load_yaml(model)
+    preset = doc["presets"]["prefill_light_perf"]
+    if variant_override:
+        preset["variant_overrides"] = {"default": {"command": command}}
+    else:
+        preset["command"] = command
+    with pytest.raises(recipe.ValidationError, match=error):
+        recipe.validate_serving_recipe_structure(doc, context="test recipe")
 
 
 def test_snapshot_provenance_supports_commit_and_local_cache_ref(tmp_path, modules):
@@ -435,22 +562,28 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
 
 
 @pytest.mark.parametrize(
-    "kind, routing, capture",
+    "kind, routing, capture, oom",
     [
-        ("groups", "zipf", False),
-        ("groups", "balanced", False),
-        ("preset", "zipf", False),
-        ("preset", "zipf", True),
+        ("groups", "zipf", False, False),
+        ("groups", "balanced", False, False),
+        ("preset", "zipf", False, False),
+        ("preset", "zipf", True, False),
+        ("preset", "zipf", False, True),
     ],
 )
 def test_run_light_perf_with_both_policy_formats(
-    tmp_path, monkeypatch, modules, kind, routing, capture
+    tmp_path, monkeypatch, modules, kind, routing, capture, oom
 ):
     recipe, runner = modules
     source = tmp_path / "source"
     recipe_path, policy_path = _write_policy(source, recipe, kind)
     monkeypatch.setattr(recipe, "REPO_ROOT", source)
     baseline = json.loads(BASELINE.read_text())
+    # Legacy policies use their original four prompts.
+    baseline["metrics"] = {
+        name: baseline["metrics"][name]
+        for name in ("prefill_4k", "prefill_16k", "prefill_64k", "prefill_100k")
+    }
     baseline["config"] = {"sdk_sha256": "e" * 64, "torch_sha256": "d" * 64}
     for metric in baseline["metrics"].values():
         metric["cv"] = 0
@@ -463,7 +596,16 @@ def test_run_light_perf_with_both_policy_formats(
         "model.safetensors.index.json",
     ):
         (checkpoint / name).write_bytes(b"{}\n")
-    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "mxfp4"},
+        },
+    )
+    baseline_path = (
+        tmp_path / BASELINE.parent.relative_to(ROOT) / f"{POLICY.stem}-light-perf.json"
+    )
     baseline_path.parent.mkdir(parents=True)
     if not capture:
         runner.write_json(baseline_path, baseline)
@@ -520,7 +662,9 @@ def test_run_light_perf_with_both_policy_formats(
     }
     for name, module in imports.items():
         monkeypatch.setitem(sys.modules, name, module)
-    launch = Mock()
+    launch = Mock(
+        side_effect=runner.BenchmarkOutOfMemory("rank 3 OOM") if oom else None
+    )
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
     measurements = Mock(return_value=baseline["metrics"])
@@ -532,8 +676,9 @@ def test_run_light_perf_with_both_policy_formats(
         image_stack=image_stack,
         capture_baseline=capture,
         local_checkpoint=None,
+        assets_map=None,
     )
-    assert runner.run(args) == 0
+    assert runner.run(args) == (1 if oom else 0)
     launch.assert_called_once()
     command = launch.call_args.args[0]
     assert command[command.index("--routing") + 1] == routing
@@ -543,6 +688,15 @@ def test_run_light_perf_with_both_policy_formats(
         assert launch.call_args.kwargs["cwd"] == args.results_dir
     else:
         assert runner.VLLM_CLI_MODULE in command
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    if oom:
+        measurements.assert_not_called()
+        assert summary == {
+            "status": "fail",
+            "failure_reason": "light_perf_measurement_oom",
+            "cases": [],
+        }
+        return
     measurements.assert_called_once_with(
         args.results_dir / "prefill.json",
         dict.fromkeys(baseline["metrics"], []),
@@ -550,7 +704,6 @@ def test_run_light_perf_with_both_policy_formats(
         routing=routing,
         sample_count=6 if kind == "preset" else 100,
     )
-    summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
     if capture:
         captured = json.loads((args.results_dir / baseline_path.name).read_text())
@@ -570,6 +723,220 @@ def test_run_light_perf_with_both_policy_formats(
     )
 
 
+@pytest.mark.parametrize(
+    "capture, mounted", [(True, False), (True, True), (False, False)]
+)
+def test_run_launches_resolved_preset_and_round_trips_baseline(
+    tmp_path, monkeypatch, modules, capture, mounted
+):
+    recipe, runner = modules
+    policy = recipe._load_yaml(POLICY)
+    baseline = json.loads(BASELINE.read_text())
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    ):
+        (checkpoint / name).write_bytes(b"{}\n")
+    quant = {"quant_method": "mxfp4"}
+    config = {"model_type": "deepseek_v41"}
+    if capture:
+        config["text_config"] = {"quantization_config": quant}
+    else:
+        config["quantization_config"] = quant
+    runner.write_json(checkpoint / "config.json", config)
+    baseline_name = BASELINE.name
+    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    baseline_path.parent.mkdir(parents=True)
+    if not capture:
+        runner.write_json(baseline_path, baseline)
+    runner.write_json(tmp_path / "provenance.json", {"commits": {}})
+    image_stack = tmp_path / "image-stack.json"
+    runner.write_json(
+        image_stack,
+        {"sdk_sha256": "e" * 64, "torch_sha256": "f" * 64},
+    )
+
+    resolved = recipe.resolve_recipe(
+        ROOT / policy["recipe"],
+        policy_path=POLICY,
+        tier="light_perf",
+        preset="TP_prefill_only",
+        model_dir=checkpoint,
+    )
+
+    def add_forward_args(parser):
+        for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
+            if flag == "--max-num-batched-tokens":
+                parser.add_argument(flag, type=int)
+            else:
+                parser.add_argument(
+                    flag, action="store_true" if value is None else "store"
+                )
+        for flag in (
+            "--model",
+            "--seed",
+            "--kv-len-jitter",
+            "--routing",
+            "--output-json",
+        ):
+            parser.add_argument(flag)
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--case", action="append")
+
+    @dataclass
+    class PrefillRequest:
+        query_len: int
+        prefix_hit = False
+
+    def parse_prefill(raw):
+        name, _, length = raw.partition("=")
+        return SimpleNamespace(name=name, requests=[PrefillRequest(int(length))])
+
+    imports = {
+        "torch": SimpleNamespace(
+            cuda=SimpleNamespace(
+                device_count=lambda: 8, get_device_name=lambda _: "ZW-M890P"
+            )
+        ),
+        "huggingface_hub": SimpleNamespace(
+            snapshot_download=lambda *_, **__: checkpoint
+        ),
+        "vllm.platforms": SimpleNamespace(
+            current_platform=SimpleNamespace(is_ppu=lambda: True)
+        ),
+        "vllm.plugins": SimpleNamespace(load_general_plugins=lambda: None),
+        "vllm.benchmarks.forward.main": SimpleNamespace(add_cli_args=add_forward_args),
+        "vllm.utils.argparse_utils": SimpleNamespace(
+            FlexibleArgumentParser=argparse.ArgumentParser
+        ),
+        "vllm.benchmarks.forward.shapes": SimpleNamespace(parse_case=parse_prefill),
+    }
+    for name, module in imports.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    launch = Mock()
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "run_benchmark", launch)
+    measurements = Mock(
+        return_value={
+            name: {**metric, "cv": 0.0} for name, metric in baseline["metrics"].items()
+        }
+    )
+    monkeypatch.setattr(runner, "read_measurements", measurements)
+    args = SimpleNamespace(
+        recipe=ROOT / policy["recipe"],
+        policy=POLICY,
+        preset="TP_prefill_only",
+        results_dir=tmp_path / "results",
+        image_stack=image_stack,
+        capture_baseline=capture,
+        local_checkpoint=checkpoint if capture and not mounted else None,
+        assets_map=None,
+    )
+    if mounted:
+        args.assets_map = tmp_path / "assets.json"
+        runner.write_json(
+            args.assets_map, {"deepseek-v4.1-flash-mxfp4": str(checkpoint)}
+        )
+        imports["huggingface_hub"].snapshot_download = Mock(side_effect=AssertionError)
+    if not capture:
+        misplaced = baseline_path.parents[1] / "810e" / baseline_name
+        misplaced.parent.mkdir()
+        baseline_path.rename(misplaced)
+        with pytest.raises(FileNotFoundError) as missing:
+            runner.run(args)
+        assert Path(missing.value.filename) == baseline_path
+        launch.assert_not_called()
+        misplaced.rename(baseline_path)
+    assert runner.run(args) == 0
+    launch.assert_called_once()
+    assert launch.call_args.args[0] == [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--local-addr=127.0.0.1",
+        "--shutdown-timeout=20",
+        "--nproc-per-node=8",
+        "--no-python",
+        *resolved["argv"],
+    ]
+    assert launch.call_args.kwargs["cwd"] == args.results_dir
+    tokens = {f"prefill_{n}k": n * 1024 for n in (4, 16, 32, 64, 100)}
+    measurements.assert_called_once_with(
+        args.results_dir / "forward.json",
+        {name: [{"query_len": n}] for name, n in tokens.items()},
+        8,
+        routing="zipf",
+        sample_count=100,
+        expected_tokens=tokens,
+    )
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    assert summary["status"] == "pass"
+    measurement = json.loads((args.results_dir / "measurement.json").read_text())
+    assert measurement["config"]["hardware"] == resolved["hardware"]
+    assert measurement["config"]["precision"] == resolved["precision"]
+    assert measurement["config"]["variant"] == resolved["variant"]
+    if mounted:
+        assert measurement["provenance"]["checkpoint_source"] == "mounted_checkpoint"
+    assert "config_mismatch" not in summary
+    if capture:
+        captured = json.loads((args.results_dir / baseline_name).read_text())
+        assert captured == baseline
+        assert set(captured) == {"schema_version", "metrics"}
+        assert all(
+            set(metric) == {"median_us"} for metric in captured["metrics"].values()
+        )
+    else:
+        assert {
+            case["case"]: case["status"] for case in summary["cases"]
+        } == dict.fromkeys(baseline["metrics"], "PASS")
+
+    runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "compressed-tensors"},
+        },
+    )
+    launch.reset_mock()
+    with pytest.raises(
+        ValueError, match=f"Expected a DeepSeek V4.1 {resolved['precision']} checkpoint"
+    ):
+        runner.run(args)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "devices",
+    [
+        ["ZW-M890P"] * 8,
+        ["PPU-ZW810E"] * 7,
+        ["PPU-ZW810E"] * 7 + ["ZW-M890P"],
+        ["unknown"] * 8,
+    ],
+)
+def test_light_perf_rejects_wrong_board_or_count(modules, devices):
+    _, runner = modules
+    with pytest.raises(ValueError, match="requires 8 PPU-ZW810E"):
+        runner.baseline_chip({"hardware": "zhenwu_810e", "ppu_count": 8}, devices)
+
+
+def test_light_perf_selects_baseline_chip_for_matching_devices(modules):
+    _, runner = modules
+    assert (
+        runner.baseline_chip(
+            {"hardware": "zhenwu_810e", "ppu_count": 2}, ["PPU-ZW810E"] * 2
+        )
+        == "810e"
+    )
+
+
 @pytest.mark.parametrize("torch_differs", [False, True])
 @pytest.mark.parametrize(
     "median_us, cv, case_status, reason",
@@ -579,8 +946,11 @@ def test_run_light_perf_with_both_policy_formats(
         (105, 0, "PASS", "not_applicable"),
         (105.00001, 0, "FAIL", "light_perf_regression"),
         (106, 0.10, "FAIL", "light_perf_regression"),
-        (104, 0.16, "UNSTABLE", "light_perf_measurement_unstable"),
-        (106, 0.16, "FAIL", "light_perf_regression"),
+        (104, 0.16, "PASS", "not_applicable"),
+        (105, 0.35, "PASS", "not_applicable"),
+        (105.00001, 0.35, "FAIL", "light_perf_regression"),
+        (104, 0.35001, "UNSTABLE", "light_perf_measurement_unstable"),
+        (106, 0.35001, "FAIL", "light_perf_regression"),
     ],
 )
 def test_light_perf_regression_threshold(
@@ -650,7 +1020,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     private = tmp_path / "private"
     (private / "results").mkdir(parents=True)
     runner.write_json(private / "results/summary.json", report)
-    public = tmp_path / "ppu-recipe-light_perf-deepseek-v4.1-flash-123-1"
+    public = tmp_path / f"ppu-recipe-light_perf-{PREFILL_KEY}-123-1"
     public.mkdir()
     summary = tmp_path / "step-summary.md"
     for key, value in {
@@ -668,7 +1038,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
         "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_LIGHT_PERF_SELECTED": "true",
+        "NOTIFY_LIGHT_PERF_MODELS": f"{PREFILL_KEY},atlas",
     }.items():
         monkeypatch.setenv(key, value)
     assert runner.publish() == 0
@@ -677,9 +1047,8 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert "Baseline configuration differs in torch_sha256." in summary.read_text()
 
     recipe_job = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E atlas"
-    light_perf_job = (
-        "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
-    )
+    light_perf_job = f"Lightweight Performance Regression / Light perf {PREFILL_KEY}"
+    atlas_perf_job = "Lightweight Performance Regression / Light perf atlas"
     artifact = tmp_path / "ppu-recipe-model_sanity-atlas-123-1"
     artifact.mkdir()
     runner.write_json(
@@ -692,9 +1061,15 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
             "micro_e2e": "pass",
         },
     )
+    atlas_perf_artifact = tmp_path / "ppu-recipe-light_perf-atlas-123-1"
+    atlas_perf_artifact.mkdir()
+    runner.write_json(
+        atlas_perf_artifact / "summary.json", runner.assess(baseline, baseline)
+    )
     jobs = {
         recipe_job: JobExecution("success", 1, 201, 60),
         light_perf_job: JobExecution("failure", 1, 202, 720),
+        atlas_perf_job: JobExecution("success", 1, 203, 60),
     }
     monkeypatch.setattr(
         "ppu_notify_nightly.run_jobs",
@@ -704,16 +1079,17 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     rows = report["results"]
     assert [(row["model"], row["status"]) for row in rows] == [
         ("atlas", "pass"),
-        ("deepseek-v4.1-flash-light-perf", "fail"),
+        (f"{PREFILL_KEY}-light-perf", "fail"),
+        ("atlas-light-perf", "pass"),
     ]
     markdown = make_payload(report, {}, 0, version="main")["markdown"]
     assert markdown["title"] == "[vllm-sail | main] PPU Nightly 晨报"
     assert (
-        "`deepseek-v4.1-flash-light-perf` · lightweight performance regression"
+        f"`{PREFILL_KEY}-light-perf` · lightweight performance regression"
         in markdown["text"]
     )
     assert "actions/runs/123/job/202" in markdown["text"]
-    monkeypatch.setenv("NOTIFY_LIGHT_PERF_SELECTED", "")
+    monkeypatch.setenv("NOTIFY_LIGHT_PERF_MODELS", "")
     assert collect(tmp_path)["results"] == rows[:1]
 
 
@@ -726,6 +1102,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         ("empty", "success", "success", "light_perf_measurement_failed"),
         ("pass", "success", "failure", "private_retention_failed"),
         ("pass", "success", "success", "not_applicable"),
+        ("oom", "failure", "success", "light_perf_measurement_oom"),
         ("timeout", "failure", "success", "light_perf_measurement_timeout"),
     ],
 )
@@ -804,6 +1181,7 @@ def test_isolated_publisher_emits_verdict_without_private_details(
         ("model_cache_check_failed", "model_cache_check"),
         ("private_retention_failed", "private_retention"),
         ("light_perf_config_mismatch", "runtime_setup"),
+        ("light_perf_measurement_oom", "lightweight performance regression"),
         ("light_perf_measurement_timeout", "lightweight performance regression"),
         ("light_perf_regression", "lightweight performance regression"),
         ("unexpected", "unknown"),
@@ -819,7 +1197,12 @@ def test_nightly_attributes_light_perf_failures(tmp_path, modules, reason, phase
         artifact / "summary.json",
         {"status": "fail", "failure_reason": reason, "cases": []},
     )
-    assert light_perf_evidence(tmp_path, "123", 1) == ("fail", phase, None, None)
+    assert light_perf_evidence(tmp_path, POLICY.stem, "123", 1) == (
+        "fail",
+        phase,
+        None,
+        None,
+    )
 
 
 @pytest.mark.parametrize("launch_signal", [None, signal.SIGTERM, signal.SIGINT])
@@ -852,12 +1235,60 @@ def test_light_perf_timeout_or_cancellation_stops_launcher(
     assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
 
 
+def test_light_perf_rank_oom_stops_hung_launcher(tmp_path, monkeypatch, modules):
+    _, runner = modules
+    launch = subprocess.Popen
+    processes = []
+
+    def track(*args, **kwargs):
+        process = launch(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", track)
+    monkeypatch.setattr(runner, "BENCHMARK_TIMEOUT_S", 10)
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys, time\n"
+        "sys.stderr.write('[rank3]: torch.OutOf')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(1.2)\n"
+        "sys.stderr.write('MemoryError: CUDA out of memory\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(60)\n",
+    ]
+    with (
+        (tmp_path / "prefill.log").open("w") as log,
+        pytest.raises(runner.BenchmarkOutOfMemory, match="rank 3"),
+    ):
+        runner.run_benchmark(argv, os.environ, log)
+    assert len(processes) == 1
+    assert processes[0].returncode in (-signal.SIGTERM, -signal.SIGKILL)
+
+
+def test_light_perf_ignores_recovered_oom_warning(tmp_path, modules):
+    _, runner = modules
+    argv = [
+        sys.executable,
+        "-c",
+        "print('[rank0]: WARNING recovered from CUDA out of memory')",
+    ]
+    with (tmp_path / "prefill.log").open("w") as log:
+        runner.run_benchmark(argv, os.environ, log)
+
+
 @pytest.mark.parametrize(
     "models, scheduled, enabled, skip_build, light_perf",
     [
         ("light_perf:deepseek-v4.1-flash", False, False, False, True),
         ("", True, False, False, False),
         ("", True, True, False, True),
+        ("", False, True, False, True),
+        ("recipe:all", False, True, False, True),
+        ("recipe:all", False, True, True, False),
+        ("", False, True, True, False),
+        ("recipe:deepseek-v4.1-flash", False, True, False, False),
         ("recipe:deepseek-v4.1-flash", False, False, False, False),
         ("recipe:all", False, False, False, False),
         ("", False, False, True, False),
@@ -870,7 +1301,7 @@ def test_nightly_selection(
         (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
     )
     step = next(s for s in flow["jobs"]["select"]["steps"] if s.get("id") == "select")
-    assert step["env"]["SCHEDULED_LIGHT_PERF_ENABLED"] == "false"
+    assert step["env"]["SCHEDULED_LIGHT_PERF_ENABLED"] == "true"
     script = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     output = tmp_path / "output"
     env = {
@@ -885,7 +1316,17 @@ def test_nightly_selection(
     }
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert (values.get("run_light_perf") == "true") is light_perf
+    if light_perf:
+        jobs = json.loads(values["light_perf_matrix"])["include"]
+        slugs = list(dict.fromkeys(Path(job["policy_path"]).stem for job in jobs))
+        assert values["light_perf_models"] == ",".join(slugs)
+        if models.startswith("light_perf:"):
+            assert slugs == [models.removeprefix("light_perf:")]
+        else:
+            assert POLICY.stem in slugs
+    else:
+        assert values["light_perf_models"] == ""
+    assert bool(values.get("light_perf_keys")) == light_perf
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"
         assert values.get("run_recipe_810e") != "true"
@@ -939,23 +1380,34 @@ def test_nightly_rejects_unprefixed_model_key(tmp_path):
     assert not output.exists()
 
 
-@pytest.mark.parametrize("scheduled", [False, True])
-def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, scheduled):
+@pytest.mark.parametrize(
+    "scheduled, light_perf_policies",
+    [(False, ()), (True, ()), (True, (POLICY.stem, "extra-light-perf"))],
+)
+def test_nightly_light_perf_uses_policies_from_target(
+    tmp_path, scheduled, light_perf_policies
+):
     target = tmp_path / "target"
     policy = yaml.safe_load(POLICY.read_text())
-    # Simulate an earlier checkout that contains the serving recipe and its fast tier.
-    policy["tiers"] = {"fast_sanity": policy["tiers"]["fast_sanity"]}
     for path in (
         CI_DIR / "ppu_recipe.py",
         CI_DIR / "ppu_e2e_select.py",
         ROOT / policy["recipe"],
+        ROOT / "tests/ppu/policy/datasets/gsm8k.yaml",
     ):
         copy = target / path.relative_to(ROOT)
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(path.read_bytes())
     target_policy = target / POLICY.relative_to(ROOT)
     target_policy.parent.mkdir(parents=True)
+    if not light_perf_policies:
+        policy["tiers"].pop("light_perf")
     target_policy.write_text(yaml.safe_dump(policy))
+    if "extra-light-perf" in light_perf_policies:
+        policy["tiers"].pop("model_sanity")
+        target_policy.with_name("extra-light-perf.yaml").write_text(
+            yaml.safe_dump(policy)
+        )
 
     flow = yaml.safe_load(
         (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
@@ -981,6 +1433,12 @@ def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, sch
         capture_output=True,
         text=True,
     )
+    if scheduled:
+        assert selection.returncode == 0, selection.stderr
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["light_perf_models"] == ",".join(light_perf_policies)
+        assert values["run_recipe"] == "true"
+        return
     assert selection.returncode != 0
     assert (
         "Light perf policy is unavailable for the selected target_ref"

@@ -42,7 +42,6 @@ from vllm_sail import envs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFIED_PIN = (REPO_ROOT / ".github" / "vllm-main-verified.commit").read_text().strip()
-RELEASE_TAG = (REPO_ROOT / ".github" / "vllm-release-tag.commit").read_text().strip()
 CANARY_WORKFLOW = REPO_ROOT / ".github/workflows/upstream-canary.yaml"
 
 
@@ -157,6 +156,14 @@ def _record_probe(cursor, sha, *, pin=VERIFIED_PIN, status="pass", **options):
         ppu_status=status,
         **options,
     )
+
+
+@pytest.fixture(autouse=True)
+def isolated_source_environment():
+    """Keep synthetic repository checks isolated from outer source-gate paths."""
+    with pytest.MonkeyPatch.context() as isolated:
+        isolated.delenv("VLLM_SOURCE_ROOT", raising=False)
+        yield
 
 
 @pytest.fixture
@@ -767,10 +774,10 @@ def test_gate5_intentional_failure_three_channel_zero_leak_and_fail_closed_wipe(
 
     build_digest = "sha256:" + "d" * 64
     runtime_digest = "sha256:" + "e" * 64
-    tainted_build = f"reg.eng.t-head.cn/internal/sdk@{build_digest}"
-    tainted_runtime = f"art.alibaba-inc.com/ppu/vllm@{runtime_digest}"
+    tainted_build = f"fixture-registry.eng.t-head.cn/internal/sdk@{build_digest}"
+    tainted_runtime = f"fixture-artifact.alibaba-inc.com/ppu/vllm@{runtime_digest}"
     tainted_sig = "/nas_aisw/models/Step-5-Preview from 10.23.45.67. token=ghp_1234567890abcdefghij123456 user=wb-998877"
-    tainted_url = "https://ci.alibaba-inc.com/mnt/wl_nas/devops/run/192.168.1.8"
+    tainted_url = "https://fixture-ci.alibaba-inc.com/mnt/wl_nas/devops/run/192.168.1.8"
 
     res = post_merge.publish_sanitized_channels(
         gear="probe",
@@ -828,7 +835,7 @@ def test_gate5_intentional_failure_three_channel_zero_leak_and_fail_closed_wipe(
     # Direct fail-closed wipe test: forced leak raises RedactionViolationError AND deletes staging files!
     for sample in (
         "host=/nas_aisw/models/Qwen",
-        "mirror=https://art.eng.t-head.cn/pypi",
+        "mirror=https://fixture-pypi.eng.t-head.cn/pypi",
         "bare_domain=eng.t-head.cn",
         "bare_corp=alibaba-inc.com",
         "node ip 10.23.45.67.",
@@ -1354,74 +1361,34 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
         assert pin_proc.stdout == "unset"
 
 
-def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_diff(
+def test_dynamic_patch_fingerprints_pass_public_redaction_and_cursor_round_trip(
     tmp_path,
 ):
-    from types import SimpleNamespace
-
     from tools import check_patch_drift
 
-    def _to_records(source_by_target: dict[str, str | None]):
-        return [
-            SimpleNamespace(target=k, original_source=v)
-            for k, v in source_by_target.items()
-        ]
-
-    real_baseline = _read_json(REPO_ROOT / "tools/patch_baseline.json")
-    assert len(real_baseline) >= 300
-    # Raw baseline contains confidential/long symbols that trip public redaction.
+    target = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
+    baseline = {target: "a" * 64}
+    changed = {target: "b" * 64}
     with pytest.raises(post_merge.RedactionViolationError):
         post_merge.assert_zero_sensitive_leaks(
-            json.dumps({"patch_fingerprints": real_baseline})
+            json.dumps({"patch_fingerprints": changed})
         )
-
-    # Opaque mapping serializes cleanly through both redaction and cursor sanitization,
-    # while still detecting incremental drift on any of the 376 targets.
-    base_sources = {
-        k: (None if v == "additive" else f"body:{k}:{v}")
-        for k, v in real_baseline.items()
-    }
-    recorded = check_patch_drift._fingerprints(_to_records(base_sources))
-    drift_clean = check_patch_drift.evaluate_drift(_to_records(base_sources), recorded)
-    opaque_map = drift_clean["opaque_fingerprints"]
-    assert len(opaque_map) == len(real_baseline)
-    cpu_payload = json.dumps({"patch_fingerprints": opaque_map}, sort_keys=True)
-    post_merge.assert_zero_sensitive_leaks(cpu_payload)
-
-    cursor = _record_probe(None, _sha(601), patch_fingerprints=opaque_map)
-    cursor_file = tmp_path / "cursor.json"
-    cursor_text = json.dumps(cursor, indent=2, sort_keys=True)
-    post_merge.assert_zero_sensitive_leaks(cursor_text)
-    cursor_file.write_text(cursor_text, encoding="utf-8")
-
-    # Exercise a real model symbol that must be redacted, regardless of
-    # which public warmup aliases sort ahead of it in the baseline.
-    step5_key = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
-    assert step5_key in real_baseline
-    with pytest.raises(post_merge.RedactionViolationError):
-        post_merge.assert_zero_sensitive_leaks(step5_key)
-    prev_sources = {**base_sources, step5_key: "soft-drifted-body-v1"}
-    prev_opaque = check_patch_drift.evaluate_drift(_to_records(prev_sources), recorded)[
-        "opaque_fingerprints"
-    ]
-    cursor_soft = _record_probe(cursor, _sha(602), patch_fingerprints=prev_opaque)
-    prev_file = tmp_path / "prev-cursor.json"
-    prev_file.write_text(json.dumps(cursor_soft), encoding="utf-8")
-    loaded_prev = check_patch_drift._read_mapping_file(prev_file, "previous baseline")
-
-    same_soft = check_patch_drift.evaluate_drift(
-        _to_records(prev_sources), recorded, previous=loaded_prev
-    )
-    assert same_soft["known_soft_drifted"] == [step5_key]
-    assert same_soft["incremental_drifted"] == []
-
-    new_drift = check_patch_drift.evaluate_drift(
-        _to_records({**base_sources, step5_key: "incremental-drifted-body-v2"}),
-        recorded,
-        previous=loaded_prev,
-    )
-    assert new_drift["incremental_drifted"] == [step5_key]
-    safe_sig = post_merge._sanitize_patch_target_signature(step5_key)
+    report = check_patch_drift.evaluate_drift(changed, baseline)
+    opaque = report["opaque_fingerprints"]
+    assert report["incremental_drifted"] == [target]
+    assert opaque == {post_merge.opaque_target_id(target): "b" * 64}
+    cursor = _record_probe(None, _sha(601), patch_fingerprints=opaque)
+    post_merge.assert_zero_sensitive_leaks(json.dumps(cursor))
+    path = tmp_path / "cursor.json"
+    path.write_text(json.dumps(cursor), encoding="utf-8")
+    previous = check_patch_drift._read_mapping_file(path, "cursor")
+    soft = check_patch_drift.evaluate_drift(changed, baseline, previous)
+    assert soft["known_soft_drifted"] == [target]
+    assert soft["incremental_drifted"] == []
+    assert check_patch_drift.evaluate_drift({target: "c" * 64}, baseline, previous)[
+        "incremental_drifted"
+    ] == [target]
+    safe_sig = post_merge._sanitize_patch_target_signature(target)
     assert safe_sig.startswith("opaque_target:t_")
     post_merge.assert_zero_sensitive_leaks(safe_sig)
 
@@ -4367,7 +4334,26 @@ def test_source_build_triage_reverified_boundary_signature(
 # ---------------------------------------------------------------------------
 
 
+def test_route_cli_rc_baseline_and_file_override(tmp_path, capsys):
+    refs = tmp_path / "ls-remote.txt"
+    refs.write_text(
+        f"{_sha(1)}\trefs/heads/main\n"
+        f"{_sha(2)}\trefs/tags/v0.31.0rc1\n"
+        f"{_sha(3)}\trefs/heads/releases/v0.32.0\n",
+        encoding="utf-8",
+    )
+    # Tags take priority over branches, but the default excludes the 0.31 line.
+    assert _cli_call("route", ls_remote_file=refs) == 0
+    assert json.loads(capsys.readouterr().out)["rc_tag"] == "releases/v0.32.0"
+
+    baseline = tmp_path / "baseline"
+    baseline.write_text("v0.32.0\n", encoding="utf-8")
+    assert _cli_call("route", ls_remote_file=refs, release_tag_file=baseline) == 0
+    assert json.loads(capsys.readouterr().out)["selected_gear"] == "probe"
+
+
 def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
+    baseline = "v0.31.0"
     sha_main = _sha(980)
     sha_exp = _sha(981)
     sha_patch_br = _sha(982)
@@ -4399,7 +4385,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
         "releases/v0.35.0": sha_v035_br,
     }
 
-    # 2. Real upstream v0.34.0 snapshot (final v0.34.0 tag already exists, RELEASE_TAG == v0.31.0):
+    # 2. Real upstream v0.34.0 snapshot (final v0.34.0 tag already exists):
     #    neither releases/v0.34.0 nor historical v0.34.0rc* may trigger rc_qualify!
     v034_only = {
         "main_sha": sha_main,
@@ -4409,7 +4395,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_auto_v034 = post_merge.route_three_gears(
         ls_remote_data=v034_only,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_auto_v034["selected_gear"] == "probe"
@@ -4419,7 +4405,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_rc_v034 = post_merge.route_three_gears(
         ls_remote_data=v034_only,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="rc_qualify",
     )
     assert d_rc_v034["selected_gear"] == "rc_qualify"
@@ -4447,7 +4433,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
         post_merge.select_newest_rc_target(
             v034_post_ga["tags"],
             v034_post_ga["release_branches"],
-            release_baseline_tag=RELEASE_TAG,
+            release_baseline_tag=baseline,
         )
         is None
     )
@@ -4456,7 +4442,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_active_v035 = post_merge.route_three_gears(
         ls_remote_data=parsed,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_active_v035["selected_gear"] == "rc_qualify"
@@ -4475,7 +4461,7 @@ def test_rc_release_branch_ls_remote_filtering_and_real_v034_final_tag_cutoff():
     d_closed_v035 = post_merge.route_three_gears(
         ls_remote_data=closed_v035,
         verified_pin=VERIFIED_PIN,
-        release_baseline_tag=RELEASE_TAG,
+        release_baseline_tag=baseline,
         requested_gear="auto",
     )
     assert d_closed_v035["selected_gear"] == "probe"
@@ -7000,8 +6986,9 @@ def _make_sail_build_root(tmp_path, pin):
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "tests/ppu/policy").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(
@@ -7630,8 +7617,9 @@ def test_ppu_bisect_probe_in_container(
         tmp_path / "staged-sail"
     )  # no .git: use runner-verified SHA
     ci = sail / "scripts/ci"
-    (sail / "tests/ppu/recipes").mkdir(parents=True)
-    (sail / "tests/ppu/recipes/probe.yaml").write_text("schema: 1\n")
+    (sail / "tests/ppu/policy").mkdir(parents=True)
+    (sail / "recipes/models").mkdir(parents=True)
+    (sail / "recipes/models/probe.yaml").write_text("schema: 1\n")
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_recipe.py", ci)
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
     donor = tmp_path / "donor"
@@ -7644,6 +7632,11 @@ def test_ppu_bisect_probe_in_container(
     shim.mkdir()
     # Refuse online/container tools. Stand in only for pip/venv and the GPU
     # workload; run the actual checkout, manifest, process groups and finalizer.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "envsetup.sh").write_text(
+        ': > "$SDK_SETUP_CALLED"\nexport TEST_SDK_READY=1\n'
+    )
     for tool in ("docker", "curl", "rustup"):
         exe = shim / tool
         _write_executable(exe, '#!/bin/sh\ntouch "$FORBIDDEN"\nexit 90\n')
@@ -7652,8 +7645,16 @@ def test_ppu_bisect_probe_in_container(
         """#!/bin/bash
 set -eu
 case "$1 $2" in
+  "$SAIL_ROOT/scripts/ci/ppu_image_stack.py capture")
+    test "$3:$4" = "--sdk:$PPU_SDK"
+    test "$5:$6" = "--output:$BUILD_WORK/image-stack.json"
+    test "$7:$8" = "--constraints:$PIP_CONSTRAINT"
+    printf '{}\\n' > "$BUILD_WORK/image-stack.json"
+    : > "$PIP_CONSTRAINT" ;;
   '-m venv') mkdir -p "$VIRTUAL_ENV/bin" ;;
   '-m pip')
+    test "$TEST_SDK_READY" = 1
+    test -f "$PIP_CONSTRAINT"
     test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
     test "$PWD" = "$BUILD_WORK/src"
     if [[ "$3" == wheel ]]; then
@@ -7674,7 +7675,7 @@ test "$EXPECTED_VLLM_COMMIT" = "$VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"
 test "$EXPECTED_SAIL_COMMIT" = "$PPU_CI_SOURCE_SHA"
 test "$REQUIRE_PR_ARTIFACT:$PPU_CI_DEVICE_COUNT:$PPU_CI_RECIPE_HARDWARE" = false:1:zhenwu_m890
 test "$MODEL_ID:$TIER" = Qwen/Qwen3.8-27B:fast_sanity
-test "$RECIPE_PATH" = tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+test "$RECIPE_PATH" = recipes/models/Qwen/Qwen3.8-27B.yaml
 test "$POLICY_PATH" = tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
 test "$CUDA_VISIBLE_DEVICES:$NVIDIA_VISIBLE_DEVICES" = 3:void
 test "$HF_HOME:$DG_JIT_CACHE_DIR:$DG_CACHE_DIR" = hf:dg:dg
@@ -7691,6 +7692,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         "BUILT": str(built),
         "SAIL": str(sail),
         "MANIFEST_COPY": str(tmp_path / "manifest"),
+        "SDK_SETUP_CALLED": str(tmp_path / "sdk-setup-called"),
         "PATH": f"{shim}:{os.environ['PATH']}",
         "FORBIDDEN": str(tmp_path / "forbidden-tool"),
         "PPU_CI_SOURCE_SHA": _sha(42),
@@ -7704,13 +7706,29 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
     interrupted = "timeout" in case or "sigterm" in case
     real_popen, real_killpg = subprocess.Popen, os.killpg
     killed = []
+    process_output = []
 
     def popen(args, *a, **kw):
+        build = args[0] == "bash" and args[1] == "-ceu"
+        if build:
+            assert "/usr/local/PPU_SDK/envsetup.sh" in args[2]
+            args = [
+                *args[:2],
+                args[2].replace("/usr/local/PPU_SDK", str(sdk)),
+                *args[3:],
+            ]
         proc = real_popen(args, *a, **kw)
         if args[0] != "bash":
             return proc
         assert kw["start_new_session"] is True
-        build = args[1] == "-ceu"
+        communicate = proc.communicate
+
+        def capture_output(*args, **kwargs):
+            output = communicate(*args, **kwargs)
+            process_output.append(output)
+            return output
+
+        proc.communicate = capture_output
         if interrupted and build == case.startswith("build-"):
             # Do not race a wall clock: first wait until a TERM-resistant group
             # member is alive, then trigger the real timeout/cancellation path.
@@ -7718,7 +7736,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
 
             def interrupt(*args, **kwargs):
                 proc.communicate = original
-                assert proc.stdout.readline() == "ready\n"
+                assert proc.stdout.readline() == "ready\n", original(timeout=5)
                 if case.endswith("sigterm"):
                     signal.raise_signal(signal.SIGTERM)
                 return original(timeout=0)
@@ -7749,7 +7767,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
             **args, in_container=True, terminate_grace_sec=0.1
         )
         == rc
-    )
+    ), process_output
     assert _read_json(output) == {
         "status": status,
         "stage": stage,
@@ -7767,6 +7785,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         assert [sig for _, sig in killed] == [signal.SIGTERM, signal.SIGKILL]
         assert killed[0][0] == killed[1][0]
     assert list(work.iterdir()) == [work / "build-cache"]
+    assert (tmp_path / "sdk-setup-called").is_file()
     assert not (tmp_path / "forbidden-tool").exists()
 
 
@@ -7875,6 +7894,7 @@ def test_canary_probe_resolves_immutable_targets(
             **os.environ,
             "SOURCE_DIR": str(REPO_ROOT),
             "GITHUB_OUTPUT": str(out),
+            "VERIFIED_PIN": _sha(8),
             "TARGET_SHA": target,
             "LAST_GREEN_SHA": last_green,
             "FALLBACK_GREEN_SHAS": fallback,
@@ -7888,7 +7908,7 @@ def test_canary_probe_resolves_immutable_targets(
         "expected": target,
         "candidate": "" if target == VERIFIED_PIN else target,
         "verified": VERIFIED_PIN,
-        "control_sha": last_green or VERIFIED_PIN,
+        "control_sha": last_green or _sha(8),
         "can_bisect": can_bisect,
     }
 
@@ -8253,6 +8273,7 @@ def _run_smoke_case(
         "GITHUB_SHA": "c" * 40,
         "GITHUB_OUTPUT": str(pub_out),
         "GITHUB_STEP_SUMMARY": str(pub_summary),
+        "VERIFIED_PIN": VERIFIED_PIN,
         "SELECTED_GEAR": "probe",
         "TARGET_SHA": "b" * 40,
         "RC_TAG": "",
@@ -9226,6 +9247,57 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert _read_json(fail_out)["status"] == "infra_error"
 
 
+def test_canary_topic_pin_is_not_a_verified_control(tmp_path, canary_jobs):
+    upstream = _init_git_repo(tmp_path / "upstream")
+    pin = _commit_repo_file(upstream, "core.py", "v1", "verified")
+    proposed = _commit_repo_file(upstream, "core.py", "v2", "proposed")
+    main = _init_git_repo(tmp_path / "main")
+    (main / ".github").mkdir()
+    pin_path = ".github/vllm-main-verified.commit"
+    _commit_repo_file(main, pin_path, pin, "verified")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "-q", str(main), str(checkout))
+    sha = _commit_repo_file(checkout, pin_path, proposed, "pin bump")
+    (checkout / "scripts/ci").mkdir(parents=True)
+    shutil.copy(post_merge.__file__, checkout / "scripts/ci")
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+        "GITHUB_SHA": sha,
+        "GITHUB_REF": "refs/heads/topic",
+        "GITHUB_OUTPUT": str(output),
+        "REQUESTED_GEAR": "probe",
+        "SCHEDULE_CRON": "",
+        "UPSTREAM_REF_OVERRIDE": proposed,
+        "LAST_GREEN_OVERRIDE": "",
+        "FORCE_PROBE": "false",
+        "PRIOR_CANARY_RUN_ID": "",
+    }
+    route = canary_jobs["route"]
+    for step in route["steps"]:
+        if step.get("id") in {"pin", "route"}:
+            script = step["run"].replace(
+                "https://github.com/vllm-project/vllm.git", upstream.as_uri()
+            )
+            subprocess.run(["bash", "-c", script], check=True, env=env, cwd=checkout)
+    result = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert result["run_cpu"] == "true"
+    assert result["last_green_sha"] == result["verified_pin"] == pin
+    assert proposed not in result["fallback_green_shas"]
+    assert route["outputs"]["verified_pin"] == "${{ steps.pin.outputs.verified_pin }}"
+    assert canary_jobs["cpu-fast-check"]["env"]["VERIFIED_PIN"] == (
+        "${{ needs.route.outputs.verified_pin }}"
+    )
+    publish = next(
+        s
+        for s in canary_jobs["publish-and-triage"]["steps"]
+        if s.get("id") == "publish"
+    )
+    assert publish["env"]["VERIFIED_PIN"] == "${{ needs.route.outputs.verified_pin }}"
+    assert "--verified-pin-file" in publish["run"]
+
+
 def test_canary_cpu_fast_check_shell_routes_dependency_and_wheel_failures(
     tmp_path, canary_jobs
 ):
@@ -9304,6 +9376,7 @@ raise SystemExit(0)
         ("stale_mirror_infra", 2, False, False),
         ("wheel_fail", 2, False, False),
         ("deps_fail", 1, True, False),
+        ("candidate_drift", 1, True, True),
     ):
         for p in cpu_dir.glob("*.json"):
             p.unlink()
@@ -9321,13 +9394,15 @@ raise SystemExit(0)
             "FALLBACK_GREEN_SHAS": "",
             "RC_TAG": "",
             "control_sha": "a" * 40,
+            "verified_pin_file": str(cpu_dir / "verified.commit"),
+            "prior_cursor_path": str(cpu_dir / "prev-baseline.json"),
         }
         proc = subprocess.run(
             [
                 "bash",
                 "-c",
-                "set -euo pipefail\nbaseline_arg=()\ncursor_arg=(--cursor-file dummy)\n"
-                + rewritten_snippet,
+                'set -euo pipefail\nbaseline_arg=(--previous-baseline "$prior_cursor_path")\n'
+                "cursor_arg=(--cursor-file dummy)\n" + rewritten_snippet,
             ],
             cwd=str(replay_root),
             env=env_replay,
@@ -9339,9 +9414,41 @@ raise SystemExit(0)
         assert any("cpu-check" in c for c in calls) is exp_cpu_check
         bisect_calls = [c for c in calls if "bisect" in c]
         assert bool(bisect_calls) is exp_bisect
+        for call in calls:
+            if "cpu-check" in call or "bisect" in call:
+                assert (
+                    call[call.index("--verified-pin-file") + 1]
+                    == env_replay["verified_pin_file"]
+                )
+            if "cpu-check" in call:
+                assert (
+                    call[call.index("--previous-baseline") + 1]
+                    == env_replay["prior_cursor_path"]
+                )
         if exp_bisect:
             probe_cmd_val = bisect_calls[0][bisect_calls[0].index("--probe-cmd") + 1]
             assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in probe_cmd_val
+            prior_cursor = cpu_dir / "prev-baseline.json"
+            prior_cursor.write_text("{}", encoding="utf-8")
+            nested = subprocess.run(
+                ["bash", "-c", probe_cmd_val],
+                cwd=replay_root,
+                env={
+                    **env_replay,
+                    "SAIL_ROOT": str(replay_root),
+                    "CANDIDATE_SHA": "c" * 40,
+                    "BISECT_MAX_STAGE": "patch_drift",
+                    "PROBE_RESULT_JSON": str(cpu_dir / "bisect-probe.json"),
+                },
+                capture_output=True,
+                text=True,
+            )
+            prior_cursor.unlink()
+            assert nested.returncode == 0, nested.stderr
+            call = json.loads(rlog.read_text(encoding="utf-8").splitlines()[-1])
+            assert "cpu-bisect-probe" in call
+            assert call[call.index("--previous-baseline") + 1] == str(prior_cursor)
+            assert call[call.index("--candidate-sha") + 1] == "c" * 40
         if mode_name in ("wheel_fail", "stale_mirror_infra"):
             res_meta = _read_json(cpu_dir / "cpu-result.json")
             assert res_meta["status"] == "infra_error"
@@ -9418,12 +9525,17 @@ def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(
     sail_root, vllm_src = cpu_diagnostic_roots
     pin_sha = "a" * 40
     cand_sha = "b" * 40
+    prior = tmp_path / "cursor.json"
+    prior.write_text(
+        json.dumps(_record_probe(None, pin_sha, pin=pin_sha)), encoding="utf-8"
+    )
 
     check_sdk = partial(
         post_merge.run_sdk_cpu_fast_check,
         vllm_src=vllm_src,
         sail_root=sail_root,
         verified_pin=pin_sha,
+        previous_baseline=prior,
     )
     # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
     fake_reg_py = tmp_path / "fake-reg-py.sh"
@@ -9473,7 +9585,16 @@ exit 1
     pass_out = tmp_path / "cpu-pass.json"
     (sail_root / "tools" / "check_patch_drift.py").write_text(
         "import json, sys; from pathlib import Path\n"
+        f"assert sys.argv[sys.argv.index('--verified-commit') + 1] == {pin_sha!r}\n"
+        f"assert sys.argv[sys.argv.index('--candidate-commit') + 1] == {cand_sha!r}\n"
+        f"assert sys.argv[sys.argv.index('--vllm-src') + 1] == {str(vllm_src.resolve())!r}\n"
+        "assert '--fetch-missing' in sys.argv\n"
+        "assert '--allow-known-soft-drift' in sys.argv\n"
+        "cursor = json.loads(Path(sys.argv[sys.argv.index('--previous-baseline') + 1]).read_text())\n"
+        f"assert cursor['last_cpu_green_sha'] == {pin_sha!r}\n"
+        "assert cursor['last_probe_record']['cpu_status'] == 'pass'\n"
         "p = Path(sys.argv[sys.argv.index('--json-output') + 1])\n"
+        f"assert str(p) == {str(tmp_path.resolve() / 'patch-drift-eval.json')!r}\n"
         "p.write_text(json.dumps({'known_soft_drifted': [], 'opaque_fingerprints': {}}), encoding='utf-8')\n",
         encoding="utf-8",
     )
@@ -9497,8 +9618,14 @@ exec {sys.executable} "$@"
         mp.setattr(
             post_merge, "check_kernel_manifest_compatibility", lambda *_a, **_kw: []
         )
+        mp.chdir(sail_root)
         rc_pass = check_sdk(
-            target_sha=pin_sha, output_json=pass_out, python_exe=str(fake_pass_py)
+            sail_root=Path("."),
+            vllm_src=Path("../vllm-src"),
+            previous_baseline=Path("../cursor.json"),
+            target_sha=cand_sha,
+            output_json=Path("../cpu-pass.json"),
+            python_exe=str(fake_pass_py),
         )
     assert rc_pass == 0
     pass_payload = _read_json(pass_out)
@@ -9554,7 +9681,7 @@ raise SystemExit(1)
         )
         capsys.readouterr()
         rc_manifest = check_sdk(
-            target_sha=pin_sha,
+            target_sha=cand_sha,
             output_json=manifest_fail_out,
             python_exe=str(fake_pass_py),
         )

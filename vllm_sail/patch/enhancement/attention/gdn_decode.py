@@ -68,9 +68,14 @@ def _pla_unsupported_reason(layer):
         return "PLA decode requires unscaled beta"
     if layer.head_k_dim != 128 or layer.head_v_dim != 128:
         return "PLA decode requires K=V=128"
-    # The SSM state pool may be fp32 or bf16: the pla k_last / k_last_packed
-    # kernels accept both (recurrence accumulates in fp32, rounding only on
-    # the state write-back; verified against pla >= 1.1.0 on ZW-890P).
+    if layer.model_config.dtype not in (torch.float16, torch.bfloat16):
+        return (
+            "PLA decode requires float16 or bfloat16 QKV activations, "
+            f"got {layer.model_config.dtype}"
+        )
+    # PLA accumulates the recurrence in FP32 for either SSM state dtype.
+    if layer.get_state_dtype()[1] not in (torch.float32, torch.bfloat16):
+        return "PLA decode requires float32 or bfloat16 SSM state"
     from vllm_sail.attention.pla_decode import (
         get_sail_cuda_pla_k_last,
         get_sail_cuda_pla_k_last_packed,
