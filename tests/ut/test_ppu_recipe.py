@@ -495,6 +495,26 @@ def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "base, suffix, preset, axis",
+    [
+        ("glm-5.3", "-decode", "decode", "tensor"),
+        ("glm-5.3-flash", "-dp-ep", "dp_ep_low_latency", "data"),
+        ("minimax-m3-mxfp4", "-dp-ep", "dp_ep_low_latency", "data"),
+    ],
+)
+def test_m890_nightly_mxfp4_parallelism(base, suffix, preset, axis):
+    flags = _nightly_launch(base, base + suffix, preset, 8)
+    assert flags[f"--{axis}-parallel-size"] == "8"
+    assert ("--enable-expert-parallel" in flags) == (axis == "data")
+    if base.startswith("glm"):
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["method"] == "mtp"
+        assert spec["num_speculative_tokens"] == 2
+    else:
+        assert "--speculative-config" not in flags
+
+
 def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3.yaml"
@@ -3165,7 +3185,7 @@ def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
     )[1]
     assert "`glm-5.3-decode`" in fast_section
-    assert "`glm-5.3-decode`" not in nightly_section
+    assert "`glm-5.3-decode`" in nightly_section
     for token in (
         "— (baseline)",
         "`fp8` (`fp8`)",
@@ -4466,8 +4486,7 @@ def test_topology_placeholder_validation_and_substitution(tmp_path: Path) -> Non
 def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Checked-in repo matrix: GLM-5.3 has prefill (TP4) + decode (TP8) in fast_sanity,
-    # and only prefill (TP4) in model_sanity; catalog-only fp8 is absent.
+    # Both tiers cover GLM-5.3 prefill and decode. Only prefill is PR-default.
     fast_checked = ppu_e2e_select.build_recipe_matrix(
         "", "fast_sanity", include_all=True
     )["include"]
@@ -4488,7 +4507,8 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
     assert nightly_by_key["glm-5.3"]["preset"] == "prefill"
-    assert "glm-5.3-decode" not in nightly_by_key
+    assert nightly_by_key["glm-5.3-decode"]["preset"] == "decode"
+    assert nightly_by_key["glm-5.3-decode"]["ppu_count"] == 8
 
     # Synthetic multi-node, PD disagg, and 810E policies in an isolated tree
     _copy_catalog(tmp_path)
