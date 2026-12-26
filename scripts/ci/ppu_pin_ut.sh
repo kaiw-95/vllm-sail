@@ -92,10 +92,10 @@ if tests <= 0 or tests - skipped <= 0:
     raise SystemExit(1)
 PY
 
-# The single-card M890 pin job has the PR wheels but no changed-file list.
-# Run just this operator suite against same-revision wheels, outside the checkout.
-if [[ "${REQUIRE_PR_ARTIFACT}" == true && "${PPU_CI_SOURCE_SHA:-}" == "${EXPECTED_SAIL_COMMIT}" ]]; then
-    python - "${WORK_DIR}" <<'PY' | tee -a "${UT_RESULTS_DIR}/pin-ut.log"
+# The controller may reuse equivalent wheels from another commit. The manifest
+# above verifies that commit. Always take PR tests from the current checkout.
+if [[ "${REQUIRE_PR_ARTIFACT}" == true ]]; then
+    python - "${WORK_DIR}" <<'PY' 2>&1 | tee -a "${UT_RESULTS_DIR}/pin-ut.log"
 import json
 import os
 import sys
@@ -110,12 +110,23 @@ isolated = work / "isolated"
 config = repo / "scripts/ci/ppu_pin_operator.json"
 catalog = json.loads(config.read_bytes())["test_catalog"]
 entry, = (test for test in catalog if test["id"] == "per-token-fp8")
+print(
+    "M890 per-token FP8",
+    "test_source=" + os.environ.get("PPU_CI_SOURCE_SHA", "unknown"),
+    "wheel_source=" + os.environ["EXPECTED_SAIL_COMMIT"],
+    flush=True,
+)
 ops.copy_test_tree(repo, isolated)
 env = ops.clean_environment(os.environ, repo, isolated)
 result, = ops.run_files([entry], "ppu15", config, isolated, work, env)
 print(entry["test"], result)
-print((work / "logs/per-token-fp8.log").read_text())
-if result["outcome"] != "success":
+try:
+    log = (work / "logs/per-token-fp8.log").read_text(encoding="utf-8", errors="replace")
+except OSError as error:
+    print(f"Cannot read M890 per-token FP8 log: {error}", file=sys.stderr)
+    log = ""
+print(log)
+if result["outcome"] != "success" or not log:
     raise SystemExit("M890 per-token FP8 device checks failed")
 junit = work / "junit/per-token-fp8.xml"
 if junit.is_file():

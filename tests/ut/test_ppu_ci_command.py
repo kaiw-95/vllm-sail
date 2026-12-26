@@ -2730,6 +2730,23 @@ def test_validate_reuses_complete_wheels_for_wheel_output_ignored_changes(
 
 
 @pytest.mark.parametrize(
+    "path",
+    [
+        "scripts/ci/ppu_pin_ut.sh",
+        "scripts/ci/ppu_pin_operator.json",
+        "scripts/ci/ppu_pin_operator.py",
+        "tests/e2e/tier_b/test_per_token_fp8_port.py",
+    ],
+)
+def test_pin_changes_run_ppu_even_when_wheels_are_reused(path, github_output):
+    control, gh = reuse_setup(
+        pr_files=[{"filename": path, "status": "modified"}],
+        source_changes={path: tree_entry(path, oid=CHANGED)},
+    )
+    assert validate_pair(control, gh, github_output) == reuse_result("full")
+
+
+@pytest.mark.parametrize(
     "path", ["README.md", "LICENSE", "MANIFEST.in", "requirements/dev.txt"]
 )
 def test_wheel_metadata_changes_block_full_reuse(path, github_output):

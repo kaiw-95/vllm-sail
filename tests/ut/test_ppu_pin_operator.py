@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.ut.test_ppu_wheel_manifest import make_donor
+
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / "tests/support/ppu_ci.py"
 RUNNER = ROOT / "scripts/ci/ppu_pin_operator.py"
@@ -49,39 +51,54 @@ def fake_device_run(entries, board, config, isolated, work, env):
     assert entry["id"] == "per-token-fp8"
     assert entry in json.loads(MANIFEST.read_bytes())["test_catalog"]
     assert board == "ppu15"
-    assert (isolated / entry["test"]).is_file()
+    test_path = entry["test"]
+    assert (isolated / test_path).read_bytes() == (ROOT / test_path).read_bytes()
+    assert env["PPU_CI_CHECKOUT"] == str(ROOT)
     assert env["PPU_CI_ISOLATED_ROOT"] == str(isolated.resolve())
     assert "VLLM_SOURCE_ROOT" not in env
+    print("mock device launch")
+    fault = os.environ["MOCK_FAULT"]
     (work / "logs").mkdir()
-    (work / "logs/per-token-fp8.log").write_text("mock device log")
+    log = work / "logs/per-token-fp8.log"
+    if fault != "missing-log":
+        log.write_bytes(
+            b"device crash \xff\xfe" if fault == "binary-log" else b"mock device log"
+        )
     (work / "junit").mkdir()
     xml = '<testsuite><property name="sample" value="42"/></testsuite>'
-    outcome = os.environ["MOCK_OUTCOME"]
+    outcome = "failure" if fault else "success"
     (work / "junit/per-token-fp8.xml").write_text(
         xml if outcome == "success" else "<testsuite>"
     )
     return [{"outcome": outcome}]
 
 
-@pytest.mark.parametrize(
-    "require_pr,same_revision,outcome",
-    [
-        ("true", True, "success"),
-        ("true", True, "failure"),
-        ("true", False, "success"),
-        ("false", True, "success"),
-    ],
-)
-def test_pin_shell_runs_m890_only_for_matching_pr_wheels(
-    tmp_path, require_pr, same_revision, outcome
-):
-    # Stub wheel installation and pin UT, then run the actual operator heredoc
-    # with only its device launch replaced. Keep pipefail and tee in the path.
+def run_pin_shell(tmp_path, *, require_pr=True, reuse=False, fault=""):
+    # Exercise the real wheel verifier and operator heredoc. Stub installation,
+    # pin UT and device execution, keeping pipefail and tee in the path.
     wheels = tmp_path / "wheels"
-    wheels.mkdir()
+    source = "b" * 40
+    wheel_source = "c" * 40 if reuse else source
+    data = make_donor(
+        wheels, vllm_commit="a" * 40, sail_commit=wheel_source, fingerprint="d" * 64
+    )
+    manifest = wheels / "wheel-manifest.json"
+    if fault == "missing-manifest":
+        manifest.unlink()
+    elif fault == "missing-commits":
+        del data["commits"]
+        manifest.write_text(json.dumps(data))
+    elif fault == "wrong-source":
+        data["commits"]["vllm-sail"] = source
+        manifest.write_text(json.dumps(data))
+    elif fault == "bad-hash":
+        data["wheels"]["vllm-sail"]["sha256"] = "0" * 64
+        manifest.write_text(json.dumps(data))
     shell = """
 python() {
-    if [[ "$1" == - && -n "${WORK_DIR:-}" && "${2:-}" == "$WORK_DIR" ]]; then
+    if [[ "$1" == */ppu_wheel_manifest.py ]]; then
+        "$PYTHON" "$@"
+    elif [[ "$1" == - && -n "${WORK_DIR:-}" && "${2:-}" == "$WORK_DIR" ]]; then
         {
             echo 'from unittest.mock import patch'
             echo 'from tests.ut.test_ppu_pin_operator import fake_device_run'
@@ -92,7 +109,7 @@ python() {
 }
 source "$1"
 """
-    result = subprocess.run(
+    return subprocess.run(
         ["bash", "-c", shell, "bash", RUNNER.with_name("ppu_pin_ut.sh")],
         cwd=tmp_path,
         env={
@@ -103,26 +120,65 @@ source "$1"
             "UT_RESULTS_DIR": str(tmp_path / "results"),
             "VLLM_SOURCE_ROOT": str(tmp_path),
             "EXPECTED_VLLM_COMMIT": "a" * 40,
-            "EXPECTED_SAIL_COMMIT": "b" * 40,
-            "PPU_CI_SOURCE_SHA": ("b" if same_revision else "c") * 40,
-            "REQUIRE_PR_ARTIFACT": require_pr,
-            "MOCK_OUTCOME": outcome,
+            "EXPECTED_SAIL_COMMIT": wheel_source,
+            "PPU_CI_WHEEL_SOURCE_SHA": wheel_source,
+            "PPU_CI_SOURCE_SHA": source,
+            "REQUIRE_PR_ARTIFACT": "true" if require_pr else "false",
+            "MOCK_FAULT": fault,
         },
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.parametrize("require_pr", [True, False])
+@pytest.mark.parametrize("reuse", [True, False])
+def test_pin_shell_runs_current_m890_tests_for_verified_pr_wheels(
+    tmp_path, require_pr, reuse
+):
+    result = run_pin_shell(tmp_path, require_pr=require_pr, reuse=reuse)
     log = result.stdout + result.stderr
-    ran = require_pr == "true" and same_revision
-    assert ("mock device log" in log) is ran, log
-    if outcome == "failure":
-        assert result.returncode != 0
-        assert "M890 per-token FP8 device checks failed" in log
-        assert "ParseError" not in log
-        assert "PPU PIN UT PASS" not in log
-    else:
-        assert result.returncode == 0, log
-        assert "PPU PIN UT PASS" in log
-        assert ("sample 42" in log) is ran
+    assert result.returncode == 0, log
+    assert "PPU PIN UT PASS" in log
+    assert log.count("mock device launch") == int(require_pr)
+    pin_log = (tmp_path / "results/pin-ut.log").read_text()
+    assert ("mock device log" in pin_log) is require_pr
+    assert ("sample 42" in pin_log) is require_pr
+    if require_pr:
+        assert "test_source=" + "b" * 40 in pin_log
+        assert "wheel_source=" + ("c" if reuse else "b") * 40 in pin_log
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("missing-manifest", "wheel-manifest.json"),
+        ("missing-commits", "does not match required PR/upstream commits"),
+        ("wrong-source", "vllm-sail source commit differs"),
+        ("bad-hash", "hashes differ from build manifest"),
+    ],
+)
+def test_pin_shell_rejects_unverified_reuse(tmp_path, fault, reason):
+    result = run_pin_shell(tmp_path, reuse=True, fault=fault)
+    log = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert reason in log
+    assert "mock device launch" not in log
+    assert "PPU PIN UT PASS" not in log
+
+
+@pytest.mark.parametrize("fault", ["truncated-xml", "missing-log", "binary-log"])
+def test_pin_shell_preserves_device_failure(tmp_path, fault):
+    result = run_pin_shell(tmp_path, fault=fault)
+    log = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "M890 per-token FP8 device checks failed" in log
+    pin_log = (tmp_path / "results/pin-ut.log").read_text()
+    assert "M890 per-token FP8 device checks failed" in pin_log
+    assert "Traceback" not in log
+    assert "PPU PIN UT PASS" not in log
+    if fault == "binary-log":
+        assert "device crash \ufffd\ufffd" in log
 
 
 def test_runtime_preserves_strict_single_device_check(tmp_path):
@@ -227,12 +283,27 @@ def test_incomplete_file_evidence_rejected(runner, tmp_path, damage):
         runner.validate_file_evidence(output, entry, "ppu10")
 
 
-def test_file_failure_does_not_stop_remaining_files(runner, tmp_path):
+@pytest.mark.parametrize("unknown_encoding", [False, True])
+def test_file_failure_does_not_stop_remaining_files(
+    runner, tmp_path, monkeypatch, unknown_encoding
+):
     result, _ = run_case(tmp_path, "def test_ok(): pass\n")
     assert result.returncode == 0
     isolated = tmp_path / "isolated"
     (isolated / "tests/e2e/test_first.py").write_text("def test_fail(): assert False\n")
     (isolated / "tests/e2e/test_second.py").write_text("def test_pass(): pass\n")
+    if unknown_encoding:
+        (isolated / "tests/e2e/test_first.py").write_text("def test_ok(): pass\n")
+        validate = runner.validate_file_evidence
+
+        def corrupt_first_xml(directory, entry, board):
+            if entry["id"] == "first":
+                (directory / "junit/first.xml").write_text(
+                    '<?xml version="1.0" encoding="bogus-encoding"?><testsuite/>'
+                )
+            return validate(directory, entry, board)
+
+        monkeypatch.setattr(runner, "validate_file_evidence", corrupt_first_xml)
     entries = [
         {
             "id": n,
@@ -255,6 +326,9 @@ def test_file_failure_does_not_stop_remaining_files(runner, tmp_path):
         entries, "ppu10", config, isolated, output, env, clock=lambda: next(ticks)
     )
     assert [r["outcome"] for r in reports] == ["failure", "success"]
+    if unknown_encoding:
+        first_log = (output / "logs/first.log").read_text()
+        assert "CI evidence validation failed: Malformed JUnit XML" in first_log
     assert all(r["duration_seconds"] == 1 for r in reports)
     assert (output / "nodes/second.json").is_file()
 

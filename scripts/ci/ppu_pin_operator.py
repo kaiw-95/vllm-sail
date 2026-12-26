@@ -82,7 +82,7 @@ def validate_file_evidence(directory, entry, board):
     require(log.is_file() and log.stat().st_size > 0, "Missing test file log")
     try:
         tree = ET.parse(directory / "junit" / (entry["id"] + ".xml"))
-    except ET.ParseError as error:
+    except (ET.ParseError, LookupError) as error:
         raise ValueError("Malformed JUnit XML") from error
     cases = tree.findall(".//testcase")
     require(
