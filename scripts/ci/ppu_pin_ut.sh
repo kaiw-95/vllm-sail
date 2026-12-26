@@ -115,12 +115,12 @@ env = ops.clean_environment(os.environ, repo, isolated)
 result, = ops.run_files([entry], "ppu15", config, isolated, work, env)
 print(entry["test"], result)
 print((work / "logs/per-token-fp8.log").read_text())
+if result["outcome"] != "success":
+    raise SystemExit("M890 per-token FP8 device checks failed")
 junit = work / "junit/per-token-fp8.xml"
 if junit.is_file():
     for prop in ET.parse(junit).iter("property"):
         print(prop.get("name"), prop.get("value"))
-if result["outcome"] != "success":
-    raise SystemExit("M890 per-token FP8 device checks failed")
 PY
 fi
 echo "PPU PIN UT PASS"

@@ -16,12 +16,113 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / "tests/support/ppu_ci.py"
 RUNNER = ROOT / "scripts/ci/ppu_pin_operator.py"
+MANIFEST = RUNNER.with_suffix(".json")
 
 
 @pytest.fixture
 def runner():
     assert RUNNER.is_file(), "Missing device runner"
     return load(RUNNER)
+
+
+def test_m890_per_token_fp8_manifest():
+    catalog = json.loads(MANIFEST.read_bytes())["test_catalog"]
+    (entry,) = [test for test in catalog if test["id"] == "per-token-fp8"]
+    assert entry["test"] == "tests/e2e/tier_b/test_per_token_fp8_port.py"
+    assert [test for test in catalog if test["test"] == entry["test"]] == [entry]
+    assert (ROOT / entry["test"]).is_file()
+    assert entry["boards"] == ["ppu15"]
+    assert entry["board_overrides"] == {}
+    assert sorted(entry["requires"]) == [
+        "compressed_tensors",
+        "deep_gemm",
+        "torch",
+        "triton",
+        "vllm",
+        "vllm_sail",
+    ]
+
+
+def fake_device_run(entries, board, config, isolated, work, env):
+    assert config == MANIFEST
+    (entry,) = entries
+    assert entry["id"] == "per-token-fp8"
+    assert entry in json.loads(MANIFEST.read_bytes())["test_catalog"]
+    assert board == "ppu15"
+    assert (isolated / entry["test"]).is_file()
+    assert env["PPU_CI_ISOLATED_ROOT"] == str(isolated.resolve())
+    assert "VLLM_SOURCE_ROOT" not in env
+    (work / "logs").mkdir()
+    (work / "logs/per-token-fp8.log").write_text("mock device log")
+    (work / "junit").mkdir()
+    xml = '<testsuite><property name="sample" value="42"/></testsuite>'
+    outcome = os.environ["MOCK_OUTCOME"]
+    (work / "junit/per-token-fp8.xml").write_text(
+        xml if outcome == "success" else "<testsuite>"
+    )
+    return [{"outcome": outcome}]
+
+
+@pytest.mark.parametrize(
+    "require_pr,same_revision,outcome",
+    [
+        ("true", True, "success"),
+        ("true", True, "failure"),
+        ("true", False, "success"),
+        ("false", True, "success"),
+    ],
+)
+def test_pin_shell_runs_m890_only_for_matching_pr_wheels(
+    tmp_path, require_pr, same_revision, outcome
+):
+    # Stub wheel installation and pin UT, then run the actual operator heredoc
+    # with only its device launch replaced. Keep pipefail and tee in the path.
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    shell = """
+python() {
+    if [[ "$1" == - && -n "${WORK_DIR:-}" && "${2:-}" == "$WORK_DIR" ]]; then
+        {
+            echo 'from unittest.mock import patch'
+            echo 'from tests.ut.test_ppu_pin_operator import fake_device_run'
+            echo 'patch("scripts.ci.ppu_pin_operator.run_files", fake_device_run).start()'
+            cat
+        } | "$PYTHON" "$@"
+    fi
+}
+source "$1"
+"""
+    result = subprocess.run(
+        ["bash", "-c", shell, "bash", RUNNER.with_name("ppu_pin_ut.sh")],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "PYTHON": sys.executable,
+            "WHEELS_DIR": str(wheels),
+            "UT_RESULTS_DIR": str(tmp_path / "results"),
+            "VLLM_SOURCE_ROOT": str(tmp_path),
+            "EXPECTED_VLLM_COMMIT": "a" * 40,
+            "EXPECTED_SAIL_COMMIT": "b" * 40,
+            "PPU_CI_SOURCE_SHA": ("b" if same_revision else "c") * 40,
+            "REQUIRE_PR_ARTIFACT": require_pr,
+            "MOCK_OUTCOME": outcome,
+        },
+        capture_output=True,
+        text=True,
+    )
+    log = result.stdout + result.stderr
+    ran = require_pr == "true" and same_revision
+    assert ("mock device log" in log) is ran, log
+    if outcome == "failure":
+        assert result.returncode != 0
+        assert "M890 per-token FP8 device checks failed" in log
+        assert "ParseError" not in log
+        assert "PPU PIN UT PASS" not in log
+    else:
+        assert result.returncode == 0, log
+        assert "PPU PIN UT PASS" in log
+        assert ("sample 42" in log) is ran
 
 
 def test_runtime_preserves_strict_single_device_check(tmp_path):
@@ -86,7 +187,8 @@ def test_isolated_tree_and_environment(runner, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "damage", ["xml", "json", "empty", "wrong-board", "call-missing", "xml-skip"]
+    "damage",
+    ["xml", "truncated", "json", "empty", "wrong-board", "call-missing", "xml-skip"],
 )
 def test_incomplete_file_evidence_rejected(runner, tmp_path, damage):
     result, report = run_case(tmp_path, "def test_ok(): pass\n")
@@ -102,6 +204,8 @@ def test_incomplete_file_evidence_rejected(runner, tmp_path, damage):
     runner.validate_file_evidence(output, entry, "ppu10")
     if damage == "xml":
         (output / "junit/sample.xml").rename(output / "junit/other.xml")
+    elif damage == "truncated":
+        (output / "junit/sample.xml").write_text("<testsuite>")
     elif damage == "json":
         node_path.rename(output / "nodes/other.json")
     elif damage == "empty":
