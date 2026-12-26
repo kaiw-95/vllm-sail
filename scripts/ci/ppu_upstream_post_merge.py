@@ -6601,9 +6601,11 @@ import importlib.abc
 import importlib.machinery
 import sys
 from enum import Enum
+from functools import cache
 from types import SimpleNamespace
 
-_TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml"})
+_HGML_TARGET = "vllm_sail.native.hgml"
+_TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml", _HGML_TARGET})
 _TRITON_IMPORTING_TARGET = "vllm.triton_utils.importing"
 _COMPANION_TOP_LEVEL = frozenset({"torchvision", "torchaudio"})
 _TORCHVISION_TRANSFORMS_MODULES = frozenset({
@@ -6624,7 +6626,36 @@ class _InterpolationMode(Enum):
     LANCZOS = "lanczos"
 
 
-class _NvmlStubLoader(importlib.abc.Loader):
+def _install_hgml_fallback(module):
+    # PPUPlatform binds get_hgml by value. Keep device discovery lazy and
+    # propagate query failures once HGML has initialized.
+    get_hgml = module.get_hgml
+
+    @cache
+    def probe_hgml():
+        try:
+            devices = get_hgml()
+        except module.HgmlError:
+            pass
+        else:
+            if devices.count():
+                return devices
+        probe = SimpleNamespace(
+            count=lambda: 1,
+            name=lambda index: "PPU-CPU-Probe",
+            capability=lambda index: (8, 9),
+            uuid=lambda index: "GPU-00000000-0000-0000-0000-000000000000",
+            index_by_uuid=lambda uuid: module.Hgml.index_by_uuid(probe, uuid),
+            total_memory=lambda index: 1,
+            pci_bus_id=lambda index: "0000:00:00.0",
+            numa_node=lambda index: 0,
+        )
+        return probe
+
+    module.get_hgml = probe_hgml
+
+
+class _DeviceManagementLoader(importlib.abc.Loader):
     def __init__(self, orig_loader):
         self._orig_loader = orig_loader
 
@@ -6634,6 +6665,9 @@ class _NvmlStubLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self._orig_loader.exec_module(module)
+        if module.__name__ == _HGML_TARGET:
+            _install_hgml_fallback(module)
+            return
         try:
             module.nvmlInit()
         except Exception:
@@ -6720,7 +6754,7 @@ class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
                     loader_cls = (
                         _TritonImportingStubLoader
                         if fullname == _TRITON_IMPORTING_TARGET
-                        else _NvmlStubLoader
+                        else _DeviceManagementLoader
                     )
                     spec.loader = loader_cls(spec.loader)
                     return spec
@@ -6894,6 +6928,8 @@ def run_sdk_cpu_fast_check(
     target = _require_sha1(target_sha, "target_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
     env = dict(os.environ)
+    # Host ordinals and empty masks do not describe the CPU probe's HGML device.
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("VLLM_VERSION", None)
     env.pop("VLLM_VERSION_OVERRIDE", None)
     env.pop("VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT", None)
