@@ -1568,6 +1568,11 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         elif isinstance(node, ast.ImportFrom):
             if filename == "ppu_ci_command.py" and node.module == "scripts.ci":
                 assert [alias.name for alias in node.names] == ["ppu_ci_plan"]
+            elif (
+                filename == "ppu_ci_command.py"
+                and node.module == "scripts.ci.ppu_wheel_manifest"
+            ):
+                assert [alias.name for alias in node.names] == ["NATIVE_INPUTS"]
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names
 
@@ -2982,6 +2987,7 @@ def donor_artifact(
         "upstream_only_with_history",
         "upstream_only_nightly_reused",
         "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
     ],
 )
 def test_shared_selector_prioritizes_nightly_then_cold_history(
@@ -3057,13 +3063,17 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
             "scripts/ci/ppu_ci_images.py",
             *UPSTREAM_BUILD_INPUTS,
         )
+        changed_input = {
+            "upstream_pin_mismatch": pin,
+            "upstream_sdk_mismatch": "scripts/ci/ppu_build_image.json",
+        }.get(nightly_result)
         base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
-            tree_entry(
-                pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
+            *(
+                tree_entry(path, oid=CHANGED if path == changed_input else BLOB)
+                for path in (pin, *extra_inputs)
             ),
-            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])
@@ -3111,7 +3121,11 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         expected = {"upstream": (555, SHA)}
     elif historical_upstream_only:
         expected = {1: (553, OLD), "upstream": (555, SHA)}
-    elif nightly_result in {"upstream_pin_mismatch", "upstream_only_nightly_reused"}:
+    elif nightly_result in {
+        "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
+        "upstream_only_nightly_reused",
+    }:
         expected = {}
     else:
         expected = {1: (553, OLD)}
@@ -4168,8 +4182,15 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     from scripts.ci import ppu_e2e_select
 
     mod = module()
-    assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
-    assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+    neutral = ppu_e2e_select._is_neutral_companion
+    assert all(neutral(path) for path in mod.SKIP_PPU_FILES)
+    assert all(neutral(prefix + "x") for prefix in mod.SKIP_PPU_PREFIXES)
+    assert neutral("tests/ut/test_unlisted.py")
+    assert not mod.plan.skip_ppu(["tests/ut/test_unlisted.py"])
+    assert not neutral("vllm_sail/platform.py")
+    assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
+    assert "scripts/ci/ppu_build_image.json" in mod.REUSE_LAUNCHERS
+    assert "scripts/ci/ppu_build_image.json" in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])
