@@ -1072,6 +1072,27 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         assert kv["kv_role"] == ("kv_producer" if role == "prefill" else "kv_consumer")
 
 
+@pytest.mark.parametrize(
+    "base, suffix, preset, tokens",
+    [
+        ("minimax-m3", "-dp-ep", "dp_ep_low_latency", 0),
+        ("deepseek-v4.1-flash", "-decode", "decode", 5),
+        ("minimax-m3.1-flash", "-decode", "decode", 7),
+    ],
+)
+def test_m890_nightly_dp_ep(base, suffix, preset, tokens):
+    flags = _nightly_launch(base, base + suffix, preset, 8)
+    assert flags["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in flags
+    assert flags["--all2all-backend"] == "deepep_low_latency"
+    if tokens:
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["method"] == "dspark"
+        assert spec["num_speculative_tokens"] == tokens
+    else:
+        assert "--speculative-config" not in flags
+
+
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     base_slug = "deepseek-v4-flash"
     slug = f"{base_slug}-dp-ep"
