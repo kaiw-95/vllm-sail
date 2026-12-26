@@ -112,9 +112,9 @@ The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
 access and an explicitly verified checkout SHA. Authorization and reporting use
-default-branch code, separate from PR code. Approval notifications stay on
-GitHub-hosted runners; command handling, validation and reporting run in
-isolated containers on `sail-cluster`.
+default-branch code, separate from PR code. The preview reporter resolves the
+PR number on `ubuntu-slim` without token permissions. Command handling,
+validation and status reporting run in isolated containers on `sail-cluster`.
 
 #### Recheck a PR against one upstream commit
 
@@ -234,9 +234,13 @@ requesting another run.
 - A change to the shared workflow, build or other shared CI controls requires
   the regular `/ci run`. This also applies when the merge source tree differs
   from the head, the base moved during verification, or the reporter cannot
-  verify the changed files or gate. A later `ready-run-all-tests` label
-  invalidates a previously credited narrower preview. Only an all-tests
-  preview or formal CI can satisfy that request.
+  verify the changed files or gate.
+- If you add `ready-run-all-tests` after a narrower preview, post `/ci run`
+  to request the full suite. The label alone starts no device jobs. On
+  matching PRs the reporter uses the label event's completed workflow run
+  to mark narrower preview credit pending. If that event is filtered or
+  the PR uses an older workflow, the earlier status can remain green.
+  Wait for an all-tests preview or formal CI before merging.
 
 The reporter reads GitHub metadata and verifies the merge parents, source
 tree, test selection and gate step. It never executes PR code or downloads
